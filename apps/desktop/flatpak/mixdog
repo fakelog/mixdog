@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+
+export MIXDOG_HOME="${MIXDOG_HOME:-$XDG_DATA_HOME/mixdog}"
+export CHROME_DESKTOP=io.mixdog.desktop.desktop
+
+exec zypak-wrapper /app/lib/mixdog/mixdog-desktop "$@"

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Mixdog
+Comment=Desktop coding agent
+Exec=mixdog %U
+Icon=io.mixdog.desktop
+Type=Application
+Terminal=false
+Categories=Development;
+MimeType=x-scheme-handler/mixdog;
+StartupWMClass=mixdog-desktop
