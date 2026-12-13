@@ -26,6 +26,7 @@ const PROVIDER_LABELS: Readonly<Record<string, string>> = {
   // Google's ACP server and the agy CLI: one agent to the user.
   'acp-antigravity': 'Antigravity ACP',
   'acp-antigravity-cli': 'Antigravity ACP',
+  'acp-minimax-code': 'MiniMax Code',
   'cursor-oauth': 'Cursor OAuth',
   'devin-oauth': 'Devin',
   'mixdog-local': 'Local Provider',

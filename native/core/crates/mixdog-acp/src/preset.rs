@@ -538,8 +538,67 @@ fn antigravity_quirks() -> Quirks {
     }
 }
 
-/// The presets Mixdog ships. Antigravity's Gemini models run on Google's official ACP server, every other model on the
-/// agy CLI: each preset is a provider of its own, and both read the quota of the provider that signs in with Google.
+fn minimax_code() -> AgentPreset {
+    let (program, args, home, path) = if cfg!(windows) {
+        (
+            "powershell",
+            vec!["-NoProfile", "-NonInteractive", "-Command", "irm https://filecdn.minimax.chat/public/install.ps1 | iex"],
+            "USERPROFILE",
+            ".minimax-code/mcode.cmd",
+        )
+    } else {
+        ("bash", vec!["-c", "curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash"], "HOME", ".minimax-code/bin/mcode")
+    };
+    AgentPreset {
+        id: "minimax-code".into(),
+        label: "MiniMax Code".into(),
+        tool_prefix: "minimax_code".into(),
+        provider: "acp-minimax-code".into(),
+        command: "mcode".into(),
+        args: vec!["acp".into()],
+        scope: ProcessScope::Shared,
+        own_tools_off: None,
+        version_args: vec!["--version".into()],
+        env: Vec::new(),
+        minimum_version: Version::new(0, 8, 8),
+        quirks: Quirks {
+            reopen: Reopen::Resume,
+            system_prompt_append: None,
+            reopen_takes_prompt: false,
+            replies_without_prompt: false,
+            mcp_tool_name: None,
+            mcp_call_deadline: None,
+            account_refusals: Vec::new(),
+            failure_mark: None,
+            signed_out_failures: vec!["Run `mcode login`".into()],
+            lost_session_failures: Vec::new(),
+            effort_tiers: Vec::new(),
+            own_orchestration: Vec::new(),
+            plan_name: None,
+            model_scope: ModelScope::ExceptPrefixes(Vec::new()),
+            runs_default: true,
+            append_tool_guidance: false,
+            mcp_max_output_bytes: None,
+            max_inline_text_bytes: None,
+            fs_read_text_file: true,
+            context_window_caps: Vec::new(),
+            default_context_window_cap: None,
+            chars_per_token_x100: None,
+        },
+        distribution: Distribution::Cli {
+            installer: Some(Command { program: program.into(), args: args.into_iter().map(str::to_owned).collect() }),
+            installed_at: vec![Location { env: Some(home.into()), path: path.into() }],
+            update_args: Some(vec!["update".into()]),
+        },
+        // Sign in in a terminal, where mcode can display the device code.
+        login: None,
+        usage: None,
+        usage_server: None,
+        same_quota_as: None,
+    }
+}
+
+/// The presets Mixdog ships. Antigravity splits its models across two presets that share a quota.
 pub fn builtin() -> Vec<AgentPreset> {
     let official = AgentPreset {
         id: "antigravity".into(),
@@ -701,7 +760,7 @@ pub fn builtin() -> Vec<AgentPreset> {
         minimum_version: Version::new(1, 5, 1),
         quirks: antigravity_quirks(),
     };
-    vec![official, cli]
+    vec![official, cli, minimax_code()]
 }
 
 #[cfg(test)]
@@ -719,6 +778,18 @@ mod tests {
 
     fn shipped(id: &str) -> AgentPreset {
         builtin().into_iter().find(|preset| preset.id == id).expect("the preset")
+    }
+
+    #[test]
+    fn minimax_code_uses_the_vendors_cli_and_supports_resuming_sessions() {
+        let preset = shipped("minimax-code");
+        assert_eq!(preset.provider, "acp-minimax-code");
+        assert_eq!(preset.command, "mcode");
+        assert_eq!(preset.args, ["acp"]);
+        assert_eq!(preset.quirks.reopen, Reopen::Resume);
+        assert!(preset.quirks.runs_default);
+        assert!(preset.quirks.model_scope.admits("MiniMax-M4"));
+        assert!(preset.login.is_none());
     }
 
     /// Antigravity's two presets are two providers that split its models between them, every model to exactly one, and
