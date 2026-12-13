@@ -34,6 +34,7 @@ pub(crate) enum Kind {
     /// `{enabled, profileId}`; always stored, so an explicit "off" never falls back to the on
     /// default.
     CookieAutoImport,
+    MemoryEmbedding,
     /// Any value; stored as Node's `markdownDefaultViewSetting` reads it: `rich`, `source`, else `preview`.
     MarkdownView,
     /// The whole `notifications` document, or one of its typed parts.
@@ -86,6 +87,7 @@ pub(crate) fn registry() -> Vec<Key> {
         key("desktop.activityRailPins", Kind::Pins, None),
         key("desktop.browserPermissions", Kind::BrowserPermissions, None),
         key("desktop.browserCookieAutoImport", Kind::CookieAutoImport, None),
+        key(mixdog_services::memory::embed::remote::SETTING, Kind::MemoryEmbedding, Some(Value::Null)),
         key("desktop.editor.markdownDefaultView", Kind::MarkdownView, None),
         key("desktop.retentionState", Kind::Any, None),
         key("desktop.unclassifiedWorkspaceRoot", Kind::String, None),
@@ -135,6 +137,7 @@ pub(crate) fn expected(kind: Kind) -> String {
         Kind::CookieAutoImport => "{enabled: boolean, profileId: a Chrome profile directory name of at most 120 \
              characters without path separators, required when enabled}"
             .into(),
+        Kind::MemoryEmbedding => "an embedding provider and model, or local for local embeddings".into(),
         Kind::NotificationsDoc => "{migratedAt, devices, overrides}".into(),
         Kind::NotificationsMigratedAt => "non-negative safe integer".into(),
         Kind::NotificationDevices => "object of device notification preferences".into(),
@@ -152,6 +155,10 @@ pub(crate) fn accepts(kind: Kind, value: &Value) -> bool {
         Kind::String => value.is_string(),
         Kind::BrowserPermissions => value.is_object(),
         Kind::CookieAutoImport => cookie_auto_import(value).is_some(),
+        Kind::MemoryEmbedding => {
+            use mixdog_services::memory::embed::remote::{LOCAL_MODEL, Selection};
+            value.is_null() || value == LOCAL_MODEL || Selection::parse(value).is_some()
+        }
         Kind::NotificationsDoc | Kind::NotificationsMigratedAt | Kind::NotificationDevices | Kind::NotificationDevice | Kind::NotificationOverrides => {
             stored_notifications(kind, value).is_some()
         }

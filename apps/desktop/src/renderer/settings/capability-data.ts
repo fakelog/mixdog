@@ -55,6 +55,7 @@ export type CapabilityApi = Partial<
     | 'updateSetting'
     | 'getNotificationPreferences'
     | 'setNotificationPreferences'
+    | 'setMemoryEmbedding'
     | 'gitCliStatus'
     | 'installGitCli'
     | 'libreOfficeStatus'

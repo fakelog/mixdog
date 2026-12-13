@@ -7,7 +7,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::memory::embed::provider::EmbeddingProvider;
 use crate::model_install::ProgressSink;
-use crate::tool_state::onnx_runtime_supported;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RuntimeFlags {
@@ -28,7 +27,7 @@ impl MemoryRuntime {
 
     /// Returns whether this process installed or already had the model files.
     pub async fn install_model(&self, cancel: &CancellationToken) -> Result<bool, String> {
-        if self.flags.secondary || !onnx_runtime_supported() {
+        if self.flags.secondary || !self.embedder.supported() {
             return Ok(false);
         }
         self.embedder.install(self.progress.as_ref(), cancel).await.map_err(|e| e.to_string())?;

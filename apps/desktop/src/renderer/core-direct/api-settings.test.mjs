@@ -111,6 +111,17 @@ test('desktop_setting_writes_announce_desktop_and_read_back_the_saved_config', a
   assert.equal(sent[2].params.value, 30);
 });
 
+test('memory embeddings save a provider model and reset to local', async () => {
+  const { api, sent } = world();
+  const selection = { provider: 'openai', model: 'text-embedding-3-small' };
+  await api.setMemoryEmbedding(selection);
+  await api.setMemoryEmbedding(null);
+  assert.deepEqual(sent, [
+    { method: 'config/value/write', params: { path: 'desktop.memoryEmbedding', value: selection } },
+    { method: 'config/value/write', params: { path: 'desktop.memoryEmbedding', value: 'local' } },
+  ]);
+});
+
 test('rail_pins_markdown_view_and_conversation_overrides_write_one_config_key', async () => {
   const { api, sent } = world({
     replies: {

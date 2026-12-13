@@ -208,8 +208,13 @@ impl ToolModules {
 
     /// `getToolModuleSettings()`.
     pub async fn settings(&self) -> Value {
+        use mixdog_services::memory::embed::remote::{SETTING, Selection};
+
         let external = self.host.external().await;
         let mut settings = value::tool_module_settings(&self.config.agent(), &external, &*self.env);
+        if let Some(selection) = self.config.get(SETTING).filter(|selection| Selection::parse(selection).is_some()) {
+            settings["memory"]["embeddingSelection"] = selection;
+        }
         if let Some(agents) = self.host.acp_agents().await {
             settings["acpAgents"] = agents;
         }
@@ -398,6 +403,15 @@ impl ToolModules {
         }
         if name == "autoEffort" && !self.host.external().await.onnx_supported {
             return Err(ToolModulesError::Failed(EFFORT_JUDGE_UNSUPPORTED.into()));
+        }
+        if name == "memory" {
+            use mixdog_services::memory::embed::remote::{SETTING, Selection};
+            let desired = self.config.get(SETTING).as_ref().and_then(Selection::parse);
+            let active = self.host.external().await.embedding_info;
+            let active = Selection::parse(&serde_json::json!({ "provider": active["provider"], "model": active["model"] }));
+            if desired != active {
+                return Err(ToolModulesError::Failed("Restart Mixdog to apply the embedding model before installing Memory.".into()));
+            }
         }
         if name == "tidy" && engines.is_some() {
             let outcome = self.prepare(name, engines.as_deref()).await?;

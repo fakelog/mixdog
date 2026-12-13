@@ -104,6 +104,9 @@ fn parse_vector(text: &str) -> Vec<f32> {
 /// The cache's model key: the bare model id for the default dtype, else the dtype-qualified identity, so another
 /// variant never reuses vectors that established different dimensions.
 fn cache_model_key(provider: &EmbeddingProvider) -> String {
+    if let Some(identity) = provider.remote_identity() {
+        return identity.to_string();
+    }
     let model_id = provider.model_id();
     if config::normalize_dtype(model_id, provider.dtype()) == config::normalize_dtype(model_id, None) {
         model_id.to_owned()
@@ -280,7 +283,8 @@ impl RawEmbedFlush {
         #[cfg(test)]
         self.calls.lock().expect("flush calls").push((limit, ids.map(<[i64]>::to_vec)));
         let idle = FlushOutcome { attempted: 0, embedded: 0, pruned: None };
-        if !onnx_runtime_supported() || limit == 0 || ids.is_some_and(<[i64]>::is_empty) {
+        let supported = self.provider.as_ref().map_or_else(onnx_runtime_supported, |provider| provider.supported());
+        if !supported || limit == 0 || ids.is_some_and(<[i64]>::is_empty) {
             return idle;
         }
         if let Err(error) = self.ensure_cache_table().await {

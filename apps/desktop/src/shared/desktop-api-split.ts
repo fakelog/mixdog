@@ -194,6 +194,7 @@ export const DIRECT_KEYS = {
     'subscribeProviderModelsChanged',
     'setNotificationVolume',
     'setBotHandoffLimit',
+    'setMemoryEmbedding',
     'setSessionRetention',
     'setBrowserPermissions',
     'setNotificationPreferences',

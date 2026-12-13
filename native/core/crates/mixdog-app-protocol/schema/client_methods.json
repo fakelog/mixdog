@@ -4835,6 +4835,12 @@
         "model": {
           "type": "string"
         },
+        "provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "supported": {
           "type": "boolean"
         }
@@ -9748,6 +9754,22 @@
       ],
       "type": "object"
     },
+    "MemoryEmbeddingSelection": {
+      "description": "The provider model selected in settings and applied at the next start.",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "provider"
+      ],
+      "type": "object"
+    },
     "MemoryMemoryControlParams": {
       "description": "Params of `memory/memoryControl`.",
       "properties": {
@@ -9769,6 +9791,16 @@
     },
     "MemoryModule": {
       "properties": {
+        "embeddingSelection": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MemoryEmbeddingSelection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "enabled": {
           "type": "boolean"
         },

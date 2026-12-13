@@ -17,7 +17,6 @@ use super::{BatchDemand, RawEmbedFlush, is_raw_embeddable};
 use crate::memory::error::MemoryError;
 use crate::memory::pg::db::{Db, Lease};
 use crate::memory::recall::hybrid::embedding_to_sql;
-use crate::tool_state::onnx_runtime_supported;
 
 const BATCH_SIZE: usize = 32;
 
@@ -152,10 +151,9 @@ async fn write_root_vectors(client: &deadpool_postgres::Object, updates: &[Updat
 }
 
 impl RawEmbedFlush {
-    /// A process with no embedding provider (the ONNX runtime is unsupported on this platform) embeds
-    /// nothing, and a root written without a vector is kept.
+    /// A process without a supported embedding backend keeps roots without vectors.
     fn embeds(&self) -> bool {
-        self.provider.is_some() && onnx_runtime_supported()
+        self.provider.as_ref().is_some_and(|provider| provider.supported())
     }
 
     /// Embeds roots that have no vector, newest first, until none are left or the deadline
