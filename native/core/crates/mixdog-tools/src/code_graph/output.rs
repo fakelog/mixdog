@@ -123,15 +123,7 @@ const MAX_BYTES_ENV: &str = "MIXDOG_CODE_GRAPH_OUTPUT_MAX_BYTES";
 
 /// `positiveEnvInt`: `parseInt` of the variable when that is a positive number, else the default.
 pub(super) fn max_bytes() -> usize {
-    std::env::var(MAX_BYTES_ENV)
-        .ok()
-        .and_then(|raw| {
-            let raw = raw.trim_start();
-            let digits: String = raw.strip_prefix('+').unwrap_or(raw).chars().take_while(char::is_ascii_digit).collect();
-            digits.parse::<usize>().ok()
-        })
-        .filter(|bytes| *bytes > 0)
-        .unwrap_or(DEFAULT_MAX_BYTES)
+    std::env::var(MAX_BYTES_ENV).ok().and_then(|raw| super::util::positive_leading_int(&raw)).unwrap_or(DEFAULT_MAX_BYTES)
 }
 
 /// Keep whole lines and replace the omitted tail with a footer naming what to re-query.
@@ -165,14 +157,7 @@ fn cap_to(answer: String, cap: usize, args: &Args) -> String {
         return best;
     }
     let footer = page_footer(args, &[], &lines, cap).unwrap_or_else(|| footer(args, &[], cap));
-    let mut end = 0;
-    for (at, c) in footer.char_indices() {
-        if at + c.len_utf8() > cap {
-            break;
-        }
-        end = at + c.len_utf8();
-    }
-    footer[..end].to_owned()
+    footer[..footer.floor_char_boundary(cap)].to_owned()
 }
 
 fn caller_range(line: &str) -> Option<(&str, usize, usize, usize)> {
@@ -267,8 +252,7 @@ fn footer(args: &Args, kept: &[&str], cap: usize) -> String {
     let symbols = args.symbol_list();
     let (label, targets) = if symbols.is_empty() { ("files", args.file_list()) } else { ("symbols", symbols) };
     if targets.len() > 1 {
-        let mode = if args.mode == "search" { "symbol_search" } else { args.mode.as_str() };
-        let header = format!("# {mode} ");
+        let header = format!("# {} ", args.mode);
         let mut current = 0;
         for line in kept {
             if let Some(name) = line.strip_prefix(&header).filter(|name| !name.is_empty())
@@ -284,10 +268,10 @@ fn footer(args: &Args, kept: &[&str], cap: usize) -> String {
         Some(target) => format!("remainder for {}={} omitted", &label[..label.len() - 1], Value::from(target.as_str())),
         None => "remainder omitted".to_owned(),
     };
-    let hint = if matches!(args.mode.as_str(), "symbols" | "references") {
-        "add file/path scope, a narrower mode, or use page with a smaller limit"
+    let hint = if matches!(args.mode.as_str(), "outline" | "references") {
+        "scope with files, or use page with a smaller limit"
     } else {
-        "add file/path scope, a narrower mode, or a smaller depth/limit"
+        "scope with files, a narrower mode, or a smaller depth/limit"
     };
     cap_marker(&limit, &shown, None, hint)
 }
@@ -305,7 +289,7 @@ mod tests {
     #[test]
     fn an_answer_within_the_budget_is_returned_unchanged() {
         let answer = numbered_lines(3);
-        let args = Args::parse(&json!({ "mode": "symbols", "files": "src/a.mjs" }));
+        let args = Args::parse(&json!({ "mode": "outline", "files": "src/a.mjs" }));
         assert_eq!(cap_to(answer.clone(), answer.len(), &args), answer);
     }
 
@@ -355,9 +339,9 @@ mod tests {
     #[test]
     fn an_answer_over_the_budget_keeps_whole_lines_and_names_what_was_left_out() {
         let answer = numbered_lines(20);
-        let args = Args::parse(&json!({ "mode": "symbols", "files": "src/a.mjs" }));
+        let args = Args::parse(&json!({ "mode": "outline", "files": "src/a.mjs" }));
         let capped = cap_to(answer.clone(), 400, &args);
-        let footer = "[output capped at 400 bytes; remainder for file=\"src/a.mjs\" omitted; narrow: add file/path scope, a narrower mode, or use page with a smaller limit]";
+        let footer = "[output capped at 400 bytes; remainder for file=\"src/a.mjs\" omitted; narrow: scope with files, or use page with a smaller limit]";
         let kept = capped.strip_suffix(footer).and_then(|body| body.strip_suffix('\n')).expect("the footer closes the answer");
         assert!(capped.len() <= 400);
         assert!(answer.starts_with(kept) && kept.lines().count() >= 1 && kept.lines().count() < 20, "{capped}");
@@ -369,15 +353,15 @@ mod tests {
 
     #[test]
     fn a_batch_answer_names_the_item_the_cut_fell_in_and_the_items_to_ask_again() {
-        let section = |name: &str| format!("# find_symbol {name}\n# best declaration candidate\nsrc/a.mjs:1-3:17 ({name})\n");
+        let section = |name: &str| format!("# definition {name}\n# best declaration candidate\nsrc/a.mjs:1-3:17 ({name})\n");
         let answer = ["fn1", "fn2", "fn3"].map(section).join("\n");
-        let args = Args::parse(&json!({ "mode": "find_symbol", "symbols": ["fn1", "fn2", "fn3"] }));
+        let args = Args::parse(&json!({ "mode": "definition", "symbols": ["fn1", "fn2", "fn3"] }));
         // The whole first item, the second item's header line and a 117-byte footer (the one a three-digit cap gives here):
         // the budget the cut falls in the second item with.
         let cap = section("fn1").len() + 1 + section("fn2").lines().next().unwrap().len() + 1 + 117;
         let capped = cap_to(answer, cap, &args);
-        assert!(capped.contains("# find_symbol fn2"), "{capped}");
-        assert!(!capped.contains("# find_symbol fn3"), "{capped}");
+        assert!(capped.contains("# definition fn2"), "{capped}");
+        assert!(!capped.contains("# definition fn3"), "{capped}");
         assert!(
             capped.ends_with(&format!(
                 "[output capped at {cap} bytes; symbols from index 1 not fully shown; narrow: re-query symbols=[\"fn2\",\"fn3\"] separately]"
@@ -388,7 +372,7 @@ mod tests {
 
     #[test]
     fn a_budget_too_small_for_the_footer_cuts_the_footer_itself() {
-        let args = Args::parse(&json!({ "mode": "symbols", "files": "src/a.mjs" }));
+        let args = Args::parse(&json!({ "mode": "outline", "files": "src/a.mjs" }));
         let capped = cap_to(numbered_lines(5), 40, &args);
         assert_eq!(capped, "[output capped at 40 bytes; remainder fo");
     }

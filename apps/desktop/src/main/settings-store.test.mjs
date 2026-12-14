@@ -29,6 +29,7 @@ test('desktop settings read the canonical agent section and desktop defaults', (
     browserHidDevices: false,
     browserPermissions: defaultBrowserPermissionPolicy(),
     saveChatLogins: true,
+    autoCleanupFinished: true,
     computerInstalled: false,
     browserInstalled: false,
   });
@@ -44,6 +45,7 @@ test('desktop settings read the canonical agent section and desktop defaults', (
         turnNotifications: false,
         notificationVolume: 250,
         usagePinned: false,
+        autoCleanupFinished: false,
       },
     }),
     {
@@ -68,6 +70,7 @@ test('desktop settings read the canonical agent section and desktop defaults', (
       browserHidDevices: false,
       browserPermissions: defaultBrowserPermissionPolicy(),
       saveChatLogins: true,
+      autoCleanupFinished: false,
       computerInstalled: false,
       browserInstalled: false,
     }
@@ -170,6 +173,22 @@ test('desktop capability validation accepts explicit voice enablement only', () 
       }),
     /requires a boolean/
   );
+});
+
+test('desktop capability validation takes the voice vocabulary only as an array of strings', () => {
+  const terms = ['Kubernetes', '', ' 김서연 '];
+  assert.deepEqual(requiredDesktopCapabilityRequest({ capability: 'setVoiceVocabulary', args: [terms] }), {
+    capability: 'setVoiceVocabulary',
+    args: [terms],
+  });
+  assert.deepEqual(requiredDesktopCapabilityRequest({ capability: 'setVoiceVocabulary', args: [[]] }).args, [[]]);
+  for (const bad of ['Kubernetes', null, { 0: 'a' }, ['a', 1], [null]]) {
+    assert.throws(
+      () => requiredDesktopCapabilityRequest({ capability: 'setVoiceVocabulary', args: [bad] }),
+      /vocabulary terms must be an array of strings/,
+      JSON.stringify(bad)
+    );
+  }
 });
 
 /** A port that records what the store asks of the core. */

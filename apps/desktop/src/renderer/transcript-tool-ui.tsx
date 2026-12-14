@@ -30,6 +30,7 @@ import React, {
   type ReactNode,
 } from 'react';
 import type { TranscriptItem } from './desktop-types';
+import { FoldedFindHint, toolItemsFindText } from './conversation-find-hint';
 import { BrowserPeekLine, SavedSignInLines, browserOpenedPage } from './browser-peek-line';
 import {
   onTerminalCommandAvailabilityChanged,
@@ -83,6 +84,7 @@ import { FullToolOutputButton, useFullToolOutput } from './tool-full-output';
 import { useToolOutputPrefetch } from './tool-output-prefetch';
 import { TranscriptArtifacts } from './transcript-artifacts-ui';
 import { announceDisclosureToggle } from './transcript-disclosure-toggle';
+import { HeightSeat, type HeightSeatProps } from './transcript-height-motion';
 import { browserPageRequestsAvailable, requestBrowserPage } from './browser-page-request';
 import { useBrowserPageIdentity } from './browser-page-identity';
 import { useLoadableFavicon } from './link-kind-icon';
@@ -181,38 +183,36 @@ function useRememberedDisclosure(
   return [open, () => choose(!open), remembered !== undefined, () => choose(true)];
 }
 
-const TOOL_DISCLOSURE_FALLBACK_MS = 260;
-
-function prefersReducedMotion(): boolean {
-  return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-}
-
-/** Disclosure in two steps so user-toggled bodies can animate: it mounts at 0fr
- *  before expanding on a committed frame and unmounts on grid-template-rows
- *  transitionend (with a timer fallback when transitions do not fire). Automatic
- *  transitions (incoming live calls) snap immediately without the 2-rAF delay. */
+/** A body opened or closed in place eases its height (transcript-height-motion.tsx): it is drawn at once and grows
+ *  from nothing, and a closing body stays drawn, as it showed, until it has closed. A reader's toggle is announced as
+ *  it is pressed, before any of it reaches the page, so a transcript keeps the toggled row where it is on screen from
+ *  the first frame (reduced motion included) until the change lands. */
 function useToolActivityDisclosure(
   panelOpen: boolean,
-  shouldAnimateRef: React.MutableRefObject<boolean>,
   /** The row the reader toggles: a transcript keeps it where it is on screen while its size lands. */
   rowRef: React.RefObject<HTMLElement | null>
 ): {
   rendered: boolean;
-  expanded: boolean;
-  animating: boolean;
-  onTransitionEnd: (event: React.TransitionEvent<HTMLElement>) => void;
+  /** A body mounted now opens in place (the call was drawn closed before): it grows from nothing. */
+  appear: boolean;
+  onLanded: () => void;
+  /** Called by the reader's toggle before it flips the state. */
+  announce: () => void;
 } {
   const [rendered, setRendered] = useState(panelOpen);
-  const [expanded, setExpanded] = useState(panelOpen);
-  const [animating, setAnimating] = useState(false);
-  const previousOpenRef = useRef(panelOpen);
+  if (panelOpen && !rendered) setRendered(true);
+  // The open state the body's height last came to rest at; null while a change of it is on its way.
+  const [landedOpen, setLandedOpen] = useState<boolean | null>(panelOpen);
+  const [shownOpen, setShownOpen] = useState(panelOpen);
+  if (shownOpen !== panelOpen) {
+    setShownOpen(panelOpen);
+    setLandedOpen(null);
+  }
+  const [announced, setAnnounced] = useState(0);
+  const drawnClosed = useRef(!panelOpen);
+  if (!panelOpen) drawnClosed.current = true;
   const panelOpenRef = useRef(panelOpen);
   panelOpenRef.current = panelOpen;
-  const expandedRef = useRef(expanded);
-  expandedRef.current = expanded;
-  const animateGateRef = useRef(shouldAnimateRef);
-  animateGateRef.current = shouldAnimateRef;
-  const fallbackTimerRef = useRef<number | null>(null);
   const toggleLanded = useRef<(() => void) | null>(null);
   const landToggle = useCallback(() => {
     const landed = toggleLanded.current;
@@ -220,110 +220,30 @@ function useToolActivityDisclosure(
     landed?.();
   }, []);
 
-  const clearFallbackTimer = useCallback(() => {
-    if (fallbackTimerRef.current !== null) {
-      window.clearTimeout(fallbackTimerRef.current);
-      fallbackTimerRef.current = null;
-    }
+  const announce = useCallback(() => {
+    // Announced before a previous toggle lands, so the transcript holds the row throughout.
+    const previous = toggleLanded.current;
+    toggleLanded.current = announceDisclosureToggle(rowRef.current, !panelOpenRef.current);
+    previous?.();
+    setAnnounced((count) => count + 1);
+  }, [rowRef]);
+
+  // A toggle lands in the commit that leaves its body as it stays: opened in full, or closed and gone (at once when
+  // the toggle changed nothing drawn).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a toggle announced again is judged again
+  useLayoutEffect(() => {
+    if (landedOpen === panelOpen && rendered === panelOpen) landToggle();
+  }, [landedOpen, rendered, panelOpen, announced, landToggle]);
+
+  useEffect(() => landToggle, [landToggle]);
+
+  const onLanded = useCallback(() => {
+    const open = panelOpenRef.current;
+    setLandedOpen(open);
+    if (!open) setRendered(false);
   }, []);
 
-  useLayoutEffect(() => {
-    if (previousOpenRef.current === panelOpen) return undefined;
-    previousOpenRef.current = panelOpen;
-    clearFallbackTimer();
-    const gate = animateGateRef.current;
-    const animate = gate.current;
-    gate.current = false;
-    if (animate) {
-      // Announced before a previous toggle lands, so the transcript holds the row throughout.
-      const previous = toggleLanded.current;
-      toggleLanded.current = announceDisclosureToggle(rowRef.current, panelOpen);
-      previous?.();
-    }
-
-    if (prefersReducedMotion() || !animate) {
-      setRendered(panelOpen);
-      setExpanded(panelOpen);
-      setAnimating(false);
-      return undefined;
-    }
-
-    if (panelOpen) {
-      setRendered(true);
-      setAnimating(true);
-      const startExpand = () => {
-        setAnimating(true);
-        setExpanded(true);
-        fallbackTimerRef.current = window.setTimeout(() => {
-          fallbackTimerRef.current = null;
-          setAnimating(false);
-        }, TOOL_DISCLOSURE_FALLBACK_MS);
-      };
-      // No frame clock (a headless DOM): expand on the next task instead.
-      if (typeof window.requestAnimationFrame !== 'function') {
-        const timer = window.setTimeout(startExpand, 0);
-        return () => {
-          window.clearTimeout(timer);
-          clearFallbackTimer();
-        };
-      }
-      let secondFrame = 0;
-      const firstFrame = window.requestAnimationFrame(() => {
-        secondFrame = window.requestAnimationFrame(startExpand);
-      });
-      return () => {
-        window.cancelAnimationFrame(firstFrame);
-        if (secondFrame) window.cancelAnimationFrame(secondFrame);
-        clearFallbackTimer();
-      };
-    }
-
-    if (!expandedRef.current) {
-      setRendered(false);
-      setAnimating(false);
-      return undefined;
-    }
-
-    setAnimating(true);
-    setExpanded(false);
-    fallbackTimerRef.current = window.setTimeout(() => {
-      fallbackTimerRef.current = null;
-      setRendered(false);
-      setAnimating(false);
-    }, TOOL_DISCLOSURE_FALLBACK_MS);
-    return () => {
-      clearFallbackTimer();
-    };
-  }, [panelOpen, clearFallbackTimer, rowRef]);
-
-  // A toggle lands in the commit that leaves its body as it stays: opened in full, or closed and gone.
-  useLayoutEffect(() => {
-    if (!animating && rendered === panelOpen && expanded === panelOpen) landToggle();
-  }, [animating, rendered, expanded, panelOpen, landToggle]);
-
-  useEffect(
-    () => () => {
-      clearFallbackTimer();
-      landToggle();
-    },
-    [clearFallbackTimer, landToggle]
-  );
-
-  const onTransitionEnd = useCallback(
-    (event: React.TransitionEvent<HTMLElement>) => {
-      if (event.target !== event.currentTarget) return;
-      if (event.propertyName !== 'grid-template-rows') return;
-      if (expandedRef.current !== panelOpenRef.current) return;
-      clearFallbackTimer();
-      setAnimating(false);
-      if (!panelOpenRef.current) {
-        setRendered(false);
-      }
-    },
-    [clearFallbackTimer]
-  );
-
-  return { rendered, expanded, animating, onTransitionEnd };
+  return { rendered, appear: drawnClosed.current, onLanded, announce };
 }
 
 interface ToolActivityGroupProps {
@@ -462,13 +382,12 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
     disclosureKey,
     calls.some((item) => toolActivityCallExpands(item, mode))
   );
-  const userToggledRef = useRef(false);
+  const groupRef = useRef<HTMLElement | null>(null);
+  const { rendered, appear, onLanded, announce } = useToolActivityDisclosure(open, groupRef);
   const handleToggleOpen = () => {
-    userToggledRef.current = true;
+    announce();
     toggleOpen();
   };
-  const groupRef = useRef<HTMLElement | null>(null);
-  const { rendered, expanded, animating, onTransitionEnd } = useToolActivityDisclosure(open, userToggledRef, groupRef);
   const contentId = useId();
   const outcomeUnknown = useToolOutcomeUnknown();
   const pending = items.some((item) => !toolItemDone(item) && !outcomeUnknown(item.id));
@@ -514,6 +433,9 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
       data-surface="desktop"
       data-open={open ? 'true' : 'false'}
       data-rendered={rendered ? 'true' : 'false'}
+      // A call the model is still writing grows its row with each preview, as a streaming reply does: not announced
+      // until it is committed.
+      aria-live={calls.some(isProvisionalCall) ? 'off' : undefined}
     >
       <button
         type="button"
@@ -533,40 +455,46 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
           </span>
         )}
         {pending && <ToolWorkingStatus startedAt={pendingStartedAt} />}
+        <FoldedFindHint folded={!open} text={() => toolItemsFindText(items)} />
         <span className="tool-chevron" aria-hidden="true">
           <ChevronRight size={16} />
         </span>
       </button>
       {rendered && (
-        <div
+        // The call list eases open and shut, and as the round gains calls.
+        <HeightSeat
           className="tool-activity-reveal"
-          data-expanded={expanded ? 'true' : 'false'}
-          data-disclosure-animating={animating ? 'true' : undefined}
-          onTransitionEnd={onTransitionEnd}
+          contentClassName="tool-activity-reveal-clip"
+          motionKey={calls.length}
+          collapsed={!open}
+          appear={appear}
+          onLanded={onLanded}
         >
-          <div className="tool-activity-reveal-clip">
-            <div className="tool-activity-content" id={contentId}>
-              <ToolActivityDetails
-                items={calls}
-                disclosureKey={disclosureKey}
-                mode={mode}
-                scope={disclosureScope}
-                liveOutput={liveOutput}
-              />
-            </div>
+          <div className="tool-activity-content" id={contentId}>
+            <ToolActivityDetails
+              items={calls}
+              disclosureKey={disclosureKey}
+              mode={mode}
+              scope={disclosureScope}
+              liveOutput={liveOutput}
+            />
           </div>
-        </div>
+        </HeightSeat>
       )}
-      {/* A page the agent opened shows its own tab; only a navigation left
-          without one gets the address card. */}
-      {openedPage ? (
-        <BrowserPeekLine sessionId={disclosureScope} page={openedPage} />
-      ) : (
-        browserPage && <ToolBrowserPageCard page={browserPage} sessionId={disclosureScope} />
-      )}
-      <SavedSignInLines items={items} />
-      <ToolComputerReadinessCard items={items} taskKey={`${disclosureScope}|${turnKey}`} />
-      <TranscriptArtifacts items={items} />
+      {/* What the round's calls leave under it (a page, a sign-in, a readiness card, artifacts) eases the row as its
+          calls change it. */}
+      <HeightSeat motionKey={items}>
+        {/* A page the agent opened shows its own tab; only a navigation left
+            without one gets the address card. */}
+        {openedPage ? (
+          <BrowserPeekLine sessionId={disclosureScope} page={openedPage} />
+        ) : (
+          browserPage && <ToolBrowserPageCard page={browserPage} sessionId={disclosureScope} />
+        )}
+        <SavedSignInLines items={items} />
+        <ToolComputerReadinessCard items={items} taskKey={`${disclosureScope}|${turnKey}`} />
+        <TranscriptArtifacts items={items} />
+      </HeightSeat>
     </article>
   );
 }, sameToolActivityGroupProps);
@@ -655,8 +583,15 @@ function ToolBrowserPageCard({ page, sessionId }: { page: ToolActivityBrowserPag
   );
 }
 
+/** A call the model has started and not committed (the core stamps its live card `provisional`). */
+function isProvisionalCall(item: TranscriptItem): boolean {
+  return item.provisional === true || flattenedToolActivityItems([item]).some((member) => member.provisional === true);
+}
+
+/** A call's row, by the id of the row it stands for (`rowId` on a card's member): the same from its first live card to
+ *  its stored row, whatever provider id the call takes on the way. */
 function activityItemKey(item: TranscriptItem, index: number): string {
-  return String(item.id ?? `${String(item.name || 'tool')}:${index}`);
+  return String(item.rowId ?? item.id ?? `${String(item.name || 'tool')}:${index}`);
 }
 
 function disclosureChildKey(parent: string, id: string): string {
@@ -762,6 +697,10 @@ function rowShowsOutcome(presentation: ToolActivityPresentation): boolean {
   return (splitLineDeltaTokens(presentation.resultLabel) as DetailLinePart[]).some((part) => part.delta);
 }
 
+function verbMetaLine(presentation: ToolActivityPresentation): string {
+  return toolActivityMetaLine({ ...presentation, resultLabel: '', fields: [], fieldsInline: false });
+}
+
 export function toolActivityMetaLine(presentation: ToolActivityPresentation): string {
   const verb = presentation.verb.trim().toLocaleLowerCase();
   // The row already opens with its verb: a part that only repeats it ("Run ·
@@ -809,7 +748,7 @@ export function ToolRowOutcome({
   // A row that cannot open, or names no subject, has nowhere else to keep its
   // status and id: they ride here, beside the verb ("실행 · 완료 · 971b88").
   if (metaBesideVerb && presentation.tone === 'neutral' && presentation.metaText) {
-    const meta = toolActivityMetaLine({ ...presentation, resultLabel: '', fields: [], fieldsInline: false });
+    const meta = verbMetaLine(presentation);
     if (meta) return <span className="tool-activity-item-result">{meta}</span>;
   }
   if (!presentation.resultLabel) return null;
@@ -872,9 +811,15 @@ function TerminalRunHeader({
     getTerminalActivityStates
   );
   const { startedAt } = header;
-  useEffect(() => noteTerminalRun(run.terminalId, run.id, startedAt), [run.terminalId, run.id, startedAt]);
+  useEffect(
+    () => noteTerminalRun(sessionId, run.terminalId, run.id, startedAt),
+    [sessionId, run.terminalId, run.id, startedAt]
+  );
   if (!sessionId || sessionId === 'new-task' || !available) return renderToolActivityHeader(header);
-  const state = terminalRunState(activity.get(run.terminalId), isLatestTerminalRun(run.terminalId, run.id));
+  const state = terminalRunState(
+    activity.get(run.terminalId),
+    isLatestTerminalRun(sessionId, run.terminalId, run.id)
+  );
   return renderToolActivityHeader({
     ...header,
     run: {
@@ -997,9 +942,9 @@ const PREVIEW_CUT_SELECTOR = '.tool-panel:not([data-kind="command"]) > .tool-pan
  *  While running, its last five output lines stream live in the same region. */
 function renderToolActivityTerminal(
   presentation: ToolActivityPresentation,
-  outputText = presentation.outputText,
-  full = presentation,
-  liveTail = ''
+  outputText: string,
+  full: ToolActivityPresentation,
+  liveTail: string
 ) {
   const shownOutput = outputText || liveTail;
   const live = !outputText && Boolean(liveTail);
@@ -1061,7 +1006,7 @@ function renderToolActivityStructured(presentation: ToolActivityPresentation) {
   );
 }
 
-function renderToolActivityReplacement(presentation: ToolActivityPresentation, full = presentation) {
+function renderToolActivityReplacement(presentation: ToolActivityPresentation, full: ToolActivityPresentation) {
   const sides = [
     { kind: 'before', label: TOOL_DETAIL_LABELS.before, text: presentation.beforeText, copy: full.beforeText },
     { kind: 'after', label: TOOL_DETAIL_LABELS.after, text: presentation.afterText, copy: full.afterText },
@@ -1177,7 +1122,9 @@ function renderToolActivityDetails(
   footer: ReactNode,
   mode: ToolActivityPreviewMode | null,
   richOutput: boolean,
-  liveTail = ''
+  liveTail: string,
+  /** How the body's height eases: opened or closed in place, and as what it shows changes. */
+  seat: Pick<HeightSeatProps, 'motionKey' | 'collapsed' | 'appear' | 'onLanded'>
 ) {
   const capped = mode === 'height' ? capPresentation(full) : null;
   const presentation = capped ? capped.view : full;
@@ -1187,10 +1134,15 @@ function renderToolActivityDetails(
     !full.headerSubject &&
     full.tone === 'neutral' &&
     Boolean(full.metaText) &&
-    rawMetaLine === toolActivityMetaLine({ ...full, resultLabel: '', fields: [], fieldsInline: false });
+    rawMetaLine === verbMetaLine(full);
   const metaLine = headerAlreadyShowsMeta ? '' : rawMetaLine;
   return (
-    <div className="tool-activity-item-body" id={contentId}>
+    <HeightSeat
+      className="tool-activity-item-body"
+      contentClassName="tool-activity-item-body-inner"
+      id={contentId}
+      {...seat}
+    >
       <ToolActivityPreview
         mode={mode}
         hiddenLines={output.hidden}
@@ -1244,7 +1196,7 @@ function renderToolActivityDetails(
           renderToolActivityOutput(presentation, output.text, full, richOutput)}
         {presentation.outputNotice && <p className="tool-activity-item-note">{presentation.outputNotice}</p>}
       </ToolActivityPreview>
-    </div>
+    </HeightSeat>
   );
 }
 
@@ -1302,7 +1254,7 @@ function ToolActivityPreview({
   }, [mode]);
   const more = Boolean(mode && onShowMore && (hiddenLines > 0 || truncated || clipped));
   return (
-    <div className="tool-activity-item-body-inner">
+    <>
       {metaLine && <p className="tool-activity-item-meta">{metaLine}</p>}
       <div className="tool-activity-preview" data-clamped={mode ?? 'false'} ref={frameRef}>
         <div>{children}</div>
@@ -1318,7 +1270,7 @@ function ToolActivityPreview({
         </button>
       )}
       {footer}
-    </div>
+    </>
   );
 }
 
@@ -1329,7 +1281,10 @@ export function outcomeUnknownPresentation(base: ToolActivityPresentation): Tool
   return { ...base, pending: false, tone: 'warning', resultLabel: t('Interrupted'), outcomeReason: '' };
 }
 
-function ToolActivityItem({
+/** Memoized: a group draws its calls again whenever one of them changes, and a call whose row did not change keeps it. */
+const ToolActivityItem = React.memo(ToolActivityItemRow);
+
+function ToolActivityItemRow({
   item: shownItem,
   disclosureKey,
   defaultOpen,
@@ -1375,35 +1330,38 @@ function ToolActivityItem({
         }
       : null;
   const panelOpen = open && presentation.hasDetails;
-  const userToggledRef = useRef(false);
+  const itemRef = useRef<HTMLElement | null>(null);
+  const { rendered, appear, onLanded, announce } = useToolActivityDisclosure(panelOpen, itemRef);
   const handleToggle = () => {
-    userToggledRef.current = true;
+    announce();
     onToggle();
   };
-  const itemRef = useRef<HTMLElement | null>(null);
-  const { rendered, expanded, animating, onTransitionEnd } = useToolActivityDisclosure(
-    panelOpen,
-    userToggledRef,
-    itemRef
-  );
   const copyGate = useMemo(
     () => (fullOutput.copyPending ? { load: fullOutput.load, failed: fullOutput.failed } : null),
     [fullOutput.copyPending, fullOutput.load, fullOutput.failed]
   );
+  // Choosing a row lifts its preview only on the way open: a preview closing by hand closes from the height it shows.
+  const previewedRef = useRef(!chosen);
+  if (panelOpen) previewedRef.current = !chosen;
+  const previewing = previewedRef.current;
   const resolvedPreview =
-    rendered && presentation.hasDetails ? resolveToolActivityPreviewState(presentation, !chosen) : null;
+    rendered && presentation.hasDetails ? resolveToolActivityPreviewState(presentation, previewing) : null;
   const liveTail = presentation.pending && presentation.command ? liveTailLines(item.liveOutput || liveOutput, 5) : '';
   const terminalRun = useMemo(() => desktopToolActivityTerminalRuns([item], scope)[0], [item, scope]);
+  // What the body shows: a preview lifted or put back, a running command's tail changing (a line more, or one growing
+  // until it wraps), its result or its whole output arriving each ease the body to its new height.
+  const bodyKey = resolvedPreview
+    ? `${resolvedPreview.mode ?? ''}|${resolvedPreview.richOutput}|${presentation.pending}|${liveTail}|${
+        presentation.outputText.length
+      }`
+    : '';
 
   return (
     <article
       ref={itemRef}
       className={`tool-activity-item ${presentation.tone}`}
       data-open={open ? 'true' : 'false'}
-      data-expanded={expanded ? 'true' : 'false'}
       data-rendered={rendered && presentation.hasDetails ? 'true' : 'false'}
-      data-disclosure-animating={animating ? 'true' : undefined}
-      onTransitionEnd={onTransitionEnd}
     >
       {terminalRun ? (
         <TerminalRunHeader
@@ -1429,12 +1387,13 @@ function ToolActivityItem({
           renderToolActivityDetails(
             presentation,
             contentId,
-            chosen ? null : keepOpen,
+            previewing ? keepOpen : null,
             openDiff,
             <FullToolOutputButton output={fullOutput} />,
             resolvedPreview.mode,
             resolvedPreview.richOutput,
-            liveTail
+            liveTail,
+            { motionKey: bodyKey, collapsed: !panelOpen, appear, onLanded }
           )}
       </ToolCopyGateContext.Provider>
     </article>
@@ -1453,35 +1412,38 @@ export function ToolCard({ item, disclosureScope = '' }: { item: TranscriptItem;
   const surface = formatToolSurface(item.name, item.args);
   const category = classifyToolCategory(item.name, surface.args);
   const rawResult = item.result ?? item.rawResult;
+  const count = Math.max(1, Math.round(Number(item.count || 1)));
   const model = useMemo(
     () =>
-      deriveToolCardModel({
-        name: item.name,
-        args: item.args,
-        result: item.result,
-        rawResult: item.rawResult,
-        isError: item.isError,
-        errorCount: item.errorCount,
-        callErrorCount: item.callErrorCount,
-        exitErrorCount: item.exitErrorCount,
-        count: item.count,
-        completedCount: done ? Math.max(1, Math.round(Number(item.count || 1))) : 0,
-        startedAt: item.startedAt,
-        completedAt: item.completedAt,
-        aggregate: Boolean(item.aggregate),
-        categories: item.categories,
-        doneCategories: item.doneCategories,
-        headerFinalized: item.headerFinalized,
-        // A pending card is derived at zero elapsed ("Running"); the ticking
-        // `<Elapsed>` leaf appends the live time, so the card never re-renders
-        // per second.
-        nowMs: done ? undefined : startedAt || undefined,
-      }) as ToolCardModel,
-    [item, done, startedAt]
+      deriveToolCardModel(
+        {
+          name: item.name,
+          args: item.args,
+          result: item.result,
+          rawResult: item.rawResult,
+          isError: item.isError,
+          errorCount: item.errorCount,
+          callErrorCount: item.callErrorCount,
+          exitErrorCount: item.exitErrorCount,
+          count: item.count,
+          completedCount: done ? count : 0,
+          startedAt: item.startedAt,
+          completedAt: item.completedAt,
+          aggregate: Boolean(item.aggregate),
+          categories: item.categories,
+          doneCategories: item.doneCategories,
+          headerFinalized: item.headerFinalized,
+          // A pending card is derived at zero elapsed ("Running"); the ticking
+          // `<Elapsed>` leaf appends the live time, so the card never re-renders
+          // per second.
+          nowMs: done ? undefined : startedAt || undefined,
+        },
+        { formatElapsed }
+      ) as ToolCardModel,
+    [item, done, startedAt, count]
   );
   const hasResult = typeof rawResult === 'string' ? Boolean(rawResult.trim()) : rawResult != null;
   const hasDetails = Boolean(model.detailLine);
-  const count = Math.max(1, Math.round(Number(item.count || 1)));
   const partialMutation = callFailedCount > 0 && toolItemHasDiff(item);
   const outcomeTone = deriveToolOutcomeTone({
     pending: model.pending,
@@ -1500,12 +1462,14 @@ export function ToolCard({ item, disclosureScope = '' }: { item: TranscriptItem;
   }, [failure]);
   const errorCard = (failure || warning) && hasResult;
   const detailRowVisible = Boolean(model.detailLine) && open;
+  const localizedFailure = model.headerFailureText ? localizeToolHeaderFailure(model.headerFailure) || t('Failed') : '';
   return (
     <article
       className={`tool-card ${failure ? 'failed' : ''} ${warning ? 'warning' : ''} ${failureArrived ? 'failure-arrived' : ''} ${done ? 'settled' : ''}`}
       data-category={category}
       data-kind={errorCard ? 'tool-error-card' : undefined}
       data-open={open ? 'true' : 'false'}
+      aria-live={isProvisionalCall(item) ? 'off' : undefined}
     >
       <button
         type="button"
@@ -1528,24 +1492,21 @@ export function ToolCard({ item, disclosureScope = '' }: { item: TranscriptItem;
             {model.labelText}
           </b>
         </span>
-        {model.headerFailureText &&
-          (() => {
-            const localizedFailure = localizeToolHeaderFailure(model.headerFailure) || t('Failed');
-            return (
-              <span
-                className={`tool-state ${warning ? 'warning' : 'failed'}`}
-                role="status"
-                title={localizedFailure !== model.headerFailureText ? model.headerFailureText : undefined}
-              >
-                {localizedFailure}
-              </span>
-            );
-          })()}
+        {model.headerFailureText && (
+          <span
+            className={`tool-state ${warning ? 'warning' : 'failed'}`}
+            role="status"
+            title={localizedFailure !== model.headerFailureText ? model.headerFailureText : undefined}
+          >
+            {localizedFailure}
+          </span>
+        )}
         {!done && (
           <span className="sr-only" role="status">
             {t('Running')}
           </span>
         )}
+        <FoldedFindHint folded={!open} text={() => toolItemsFindText([item])} />
         {hasDetails && (
           <span className="tool-chevron" aria-hidden="true">
             <ChevronRight size={16} />

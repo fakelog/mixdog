@@ -209,7 +209,7 @@ mod prefix_guard_tests {
 
 /// The thread a Codex request names. Node's `codexWireSendOpts` fixes the wire window at `<wire id>:0` whatever the
 /// compaction count, and `buildRequestSendOptions` sends the turn's start as the stamp its id was minted from.
-pub(crate) fn wire_thread(id: ThreadId, turn: Option<mixdog_core_api::ids::TurnId>) -> RequestThread {
+fn wire_thread(id: ThreadId, turn: Option<mixdog_core_api::ids::TurnId>) -> RequestThread {
     let turn_started_at_ms = turn.as_ref().and_then(|t| mixdog_ai::providers::openai::client_meta::v7_stamp(t.as_str()));
     RequestThread { id, window: 0, turn, turn_started_at_ms }
 }
@@ -227,15 +227,15 @@ fn is_uuid_v7(value: &str) -> bool {
 /// (`codexWireSessionId`, `ensureCodexWireSessionId`), which is not the thread's id, as the id of every request of the
 /// session, compaction summaries included; any other route names the thread itself. A Codex header with no valid stored
 /// identity falls back to the thread id only for requests built outside a turn; `assemble` mints and stores one first.
-pub(crate) fn request_identity(thread: &ThreadId, header: &Header, turn: Option<mixdog_core_api::ids::TurnId>) -> RequestThread {
+fn request_identity(thread: &ThreadId, header: &Header, turn: Option<mixdog_core_api::ids::TurnId>) -> RequestThread {
     let stored = text(header, "codexWireSessionId").to_lowercase();
     let wire = (text(header, "provider") == "openai-oauth" && is_uuid_v7(&stored)).then(|| ThreadId::from(stored.as_str()));
     wire_thread(wire.unwrap_or_else(|| thread.clone()), turn)
 }
 
-/// The identity fields of a request's options, shared by the turn's assembly and the parity test: Node's
-/// `codexSessionId`, thread and cache key are all the stored wire identity (`cache-strategy.mjs:312`).
-pub(crate) fn apply_identity(
+/// The identity fields of a request's options: Node's `codexSessionId`, thread and cache key are all the stored wire
+/// identity (`cache-strategy.mjs:312`).
+pub(super) fn apply_identity(
     options: &mut mixdog_core_api::domain::provider::RequestOptions,
     thread: &ThreadId,
     header: &Header,
@@ -252,7 +252,7 @@ pub(crate) fn apply_identity(
 /// `...session.providerCacheOpts`, spread last into every send's options (`ask-turn-loop-options.mjs:74-77`): the
 /// session's cache policy. Its `cacheStrategy` is what the Anthropic body reads as `model_parameters.cacheStrategy`
 /// (a lead session's message breakpoints are `1h`), its `promptCacheScope` the request's cache scope.
-pub(crate) fn apply_cache_opts(options: &mut mixdog_core_api::domain::provider::RequestOptions, header: &Header) {
+fn apply_cache_opts(options: &mut mixdog_core_api::domain::provider::RequestOptions, header: &Header) {
     let Some(opts) = header.get("providerCacheOpts").and_then(Value::as_object) else { return };
     for key in [
         "cacheStrategy",
@@ -272,10 +272,7 @@ pub(crate) fn apply_cache_opts(options: &mut mixdog_core_api::domain::provider::
         "promptCacheLaneSeed",
     ] {
         if let Some(value) = opts.get(key).filter(|v| key != "cacheStrategy" || v.is_object()) {
-            let parameters = options.model_parameters.get_or_insert_with(|| Value::Object(serde_json::Map::new()));
-            if let Some(parameters) = parameters.as_object_mut() {
-                parameters.insert(key.to_owned(), value.clone());
-            }
+            insert_model_parameter(options, key, value.clone());
         }
     }
     if let Some(scope) = opts.get("promptCacheScope").and_then(Value::as_str) {
@@ -288,9 +285,10 @@ fn apply_route_options(options: &mut mixdog_core_api::domain::provider::RequestO
     options.fast = header.get("fast").and_then(Value::as_bool) == Some(true);
     options.prompt_cache_key = Some(text(header, "promptCacheKey").to_owned()).filter(|k| !k.is_empty());
     options.model_parameters = header.get("modelParameters").filter(|v| v.is_object()).cloned();
+    options.account_pin = Some(text(header, "account").to_owned()).filter(|account| !account.is_empty());
     apply_cache_opts(options, header);
     apply_selected_window(options, header);
-    options.wire_pin = wire_pin_of(header.get("wireRoute"));
+    options.wire_pin = header.get("wireRoute").and_then(mixdog_core_api::domain::provider::WirePin::from_route);
 }
 
 /// Resolves the request effort for a turn or hop through the single core effort resolver.
@@ -303,11 +301,7 @@ fn resolve_request_effort_with(
 ) -> Option<String> {
     let provider_id = text(header, "provider");
     let model_id = text(header, "model");
-    let route_effort = if header.contains_key("effort") {
-        Some(text(header, "effort")).filter(|e| !e.is_empty())
-    } else {
-        header.get("preset").and_then(|preset| preset.get("effort")).and_then(Value::as_str).map(mixdog_js::js_trim).filter(|e| !e.is_empty())
-    };
+    let route_effort = route_effort(header);
     let meta = (!provider_id.is_empty() && !model_id.is_empty()).then(|| model_meta(provider_id, model_id));
     let configured = (!provider_id.is_empty()).then(|| provider_effort(provider_id)).flatten();
     let rejected = (!provider_id.is_empty() && !model_id.is_empty()).then(|| effort_rejection(provider_id, model_id)).flatten();
@@ -341,14 +335,25 @@ fn resolve_request_effort(header: &Header, judged: Option<&str>, facts: &dyn mix
 /// key is the one source; a falsy window is not passed.
 fn apply_selected_window(options: &mut mixdog_core_api::domain::provider::RequestOptions, header: &Header) {
     let Some(window) = header.get("selectedContextWindow").filter(|v| v.as_f64().is_some_and(|n| n > 0.0)) else { return };
+    insert_model_parameter(options, "selectedContextWindow", window.clone());
+}
+
+fn insert_model_parameter(options: &mut mixdog_core_api::domain::provider::RequestOptions, key: &str, value: Value) {
     let parameters = options.model_parameters.get_or_insert_with(|| Value::Object(serde_json::Map::new()));
     if let Some(parameters) = parameters.as_object_mut() {
-        parameters.insert("selectedContextWindow".to_owned(), window.clone());
+        parameters.insert(key.to_owned(), value);
     }
 }
 
 fn text<'a>(header: &'a Header, key: &str) -> &'a str {
     header.get(key).and_then(Value::as_str).map_or("", mixdog_js::js_trim)
+}
+
+/// The effort the route asks for: the header's own `effort` when it has the key (a `null` one asks for none), else its
+/// preset's.
+pub(super) fn route_effort(header: &Header) -> Option<&str> {
+    let effort = if header.contains_key("effort") { header.get("effort") } else { header.get("preset").and_then(|preset| preset.get("effort")) };
+    effort.and_then(Value::as_str).map(mixdog_js::js_trim).filter(|e| !e.is_empty())
 }
 
 /// `snapshotProviderRequestTools` at a request boundary: `tools` as the provider is sent them, with the catalog tools the
@@ -369,11 +374,6 @@ pub(crate) fn boundary_tools(
     let provider = text(header, "provider").to_lowercase();
     let referenced = native.iter().flat_map(|record| super::context_world::native_references(Some(record), &provider)).collect();
     super::context_world::snapshot_tools(header, tools, referenced, &provider)
-}
-
-/// The session's `wireRoute` as the pin a gateway's send reads; `None` without one.
-fn wire_pin_of(route: Option<&Value>) -> Option<mixdog_core_api::domain::provider::WirePin> {
-    mixdog_core_api::domain::provider::WirePin::from_route(route?)
 }
 
 /// A provider no family serves is one that is not there: a custom provider just removed has no entry for the readiness to build
@@ -402,8 +402,8 @@ fn preflight_failure_error(failure: PreflightFailure, notice: Option<mixdog_agen
         mixdog_core_session::session::failure_record::attach_failure_notice(&mut data, &notice);
     }
     match failure.reason {
-        PreflightReason::QuotaExhausted { reset_at, scope, .. } => {
-            mixdog_core_session::session::failure_record::quota_turn_error(message, &failure.provider, &failure.model, reset_at, scope, data)
+        PreflightReason::QuotaExhausted { reset_at, scope, hold, .. } => {
+            mixdog_core_session::session::failure_record::held_quota_turn_error(message, &failure.provider, &failure.model, reset_at, scope, hold, data)
         }
         PreflightReason::Unauthenticated { .. } => mixdog_core_session::session::failure_record::auth_turn_error(message, &failure.provider, data),
         PreflightReason::Unavailable { .. } => TurnError { message, data, provider_error: None },
@@ -431,7 +431,7 @@ fn not_available(
 /// or a cold heir does not carry the source's, `cold-heir.mjs:70`) mints one and stores it before its first request.
 /// `Some` is the session's header as stored afterwards; `None` when the session needed none.
 #[allow(clippy::result_large_err, reason = "Preserve the canonical structured core/provider failure by value without boxing or changing this call contract")]
-pub(crate) async fn ensure_codex_wire_id(
+async fn ensure_codex_wire_id(
     directory: &mixdog_core_session::session::SessionDirectory,
     thread: &ThreadId,
     header: &Header,
@@ -670,7 +670,7 @@ mod identity_tests {
         assert_eq!(request_of(&thread, &header).session_id, options.session_id);
     }
 
-    /// What creation recorded is what the request carries: a worker's message tail (`5m`), a tool-free one-shot
+    /// What creation recorded is what the request carries: a worker's message tail (`1h`), a tool-free one-shot
     /// maintenance role (`cycle1-agent`) no message tail at all, and a maintenance role whose header exposes tools a `5m`
     /// message tail — both maintenance forms on the shared prompt-cache scope.
     #[test]
@@ -689,7 +689,7 @@ mod identity_tests {
             options
         };
         let worker = options_of("worker", None);
-        assert_eq!(worker.model_parameters.unwrap()["cacheStrategy"]["messages"], "5m");
+        assert_eq!(worker.model_parameters.unwrap()["cacheStrategy"]["messages"], "1h");
         let cycle = options_of("cycle1-agent", None);
         assert_eq!(cycle.model_parameters.unwrap()["cacheStrategy"]["messages"], "none");
         assert_eq!(cycle.prompt_cache_scope.as_deref(), Some("shared"));
@@ -1073,19 +1073,16 @@ impl HostRunParts {
         let s = &self.services;
         let worktree_root = header.get("isolatedWorktreeRoot").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
         let build_dir = header.get("isolatedBuildDir").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-        let processes: Arc<dyn ProcessManager> = match worktree_root {
-            Some(worktree_root) => Arc::new(super::isolated_processes::IsolatedProcessManager::new(
-                s.processes.clone(),
-                PathBuf::from(worktree_root),
-                build_dir.map(PathBuf::from),
-            )),
-            None => s.processes.clone(),
-        };
-        let files: Arc<dyn mixdog_core_api::domain::fs::FileService> = match worktree_root {
-            Some(worktree_root) => {
-                Arc::new(super::isolated_processes::IsolatedFileService::new(s.files.clone(), PathBuf::from(worktree_root), build_dir.map(PathBuf::from)))
-            }
-            None => s.files.clone(),
+        let (processes, files): (Arc<dyn ProcessManager>, Arc<dyn FileService>) = match worktree_root {
+            Some(worktree_root) => (
+                Arc::new(super::isolated_processes::IsolatedProcessManager::new(
+                    s.processes.clone(),
+                    PathBuf::from(worktree_root),
+                    build_dir.map(PathBuf::from),
+                )),
+                Arc::new(super::isolated_processes::IsolatedFileService::new(s.files.clone(), PathBuf::from(worktree_root), build_dir.map(PathBuf::from))),
+            ),
+            None => (s.processes.clone(), s.files.clone()),
         };
         Ok(ToolEnv {
             thread_id: input.thread.clone(),
@@ -1106,7 +1103,11 @@ impl HostRunParts {
 
     /// `beginTodoTurn(session, { genuine: !turnPromptSource?.source })` over the cycle state the record carries.
     async fn turn_guards(&self, input: &AssembleInput<'_>, header: &Header, hidden: bool) -> Arc<dyn TurnGuards> {
-        let todo_guards = Arc::new(TodoGuards::new(self.services.seams.todo_view(input.thread, header), hidden).with_saved(header.get("todoCheck")));
+        let todo_guards = Arc::new(
+            TodoGuards::new(self.services.seams.todo_view(input.thread, header), hidden)
+                .delegated(super::compaction_world::is_agent_owner(header))
+                .with_saved(header.get("todoCheck")),
+        );
         todo_guards.start_turn(!input.injected).await;
         todo_guards
     }
@@ -1621,7 +1622,7 @@ async fn pin_wire_route(
         set.insert("providerCacheOpts".into(), opts.clone());
     }
     if let Some(pin) = pin {
-        options.wire_pin = wire_pin_of(Some(&pin));
+        options.wire_pin = mixdog_core_api::domain::provider::WirePin::from_route(&pin);
         set.insert("wireRoute".into(), pin);
     }
     input
@@ -1637,6 +1638,14 @@ impl RunParts for HostRunParts {
     fn live_header(&self, thread: &ThreadId) -> Option<Header> {
         let directory = self.services.directory.upgrade()?;
         Some((*directory.live_header(thread).header()).clone())
+    }
+
+    async fn start_on_ready_route(&self, thread: &ThreadId) {
+        let Some(header) = self.live_header(thread) else { return };
+        let Some(host) = self.services.seams.hop_host(thread, &header).filter(|host| host.session().is_some()) else { return };
+        if let Err(error) = RouteHop::new(host).start_on_ready_route().await {
+            tracing::warn!(thread = thread.as_str(), "[route] the new session stays on the route it was created on: {error}");
+        }
     }
 
     async fn reconcile_turn(&self, thread: &ThreadId, admitted: Header, conversation: bool) -> Result<Header, TurnError> {
@@ -1847,12 +1856,7 @@ impl RunParts for HostRunParts {
         // The turn-start fold ran before assembly: consume the one-shot compaction intent here so later outside turns
         // do not keep re-folding the prompt.
         if header.get("pendingCacheBreakIntent").and_then(Value::as_str).is_some() {
-            let change = mixdog_store::schema::record::HeaderChange {
-                set: serde_json::Map::new(),
-                unset: vec!["pendingCacheBreakIntent".into()],
-                patch: Default::default(),
-            };
-            input.port.save_header(change).await.map_err(|_| refuse("the session's pending cache break could not be taken"))?;
+            drop_cache_break_intent(&input).await?;
             header.shift_remove("pendingCacheBreakIntent");
         }
         let header = &header;
@@ -2055,7 +2059,6 @@ impl HostRunParts {
 
         let mut config = RunConfig::new(thread.clone(), input.turn.clone(), text(header, "model"));
         // `send-phase.mjs:117`: the adapters report the tools they leave out of a request here.
-        let mut options = options;
         options.on_tool_excluded = Some(super::tool_exclusions::sink(s.exclusions.clone(), thread.clone(), observer.clone(), s.directory.clone()));
         // Each provider attempt of the loop, whatever provider a route hop moved it to, begins a new set;
         // a side question's attempts do not (Node's `send-phase` is the loop's).
@@ -2083,12 +2086,7 @@ impl HostRunParts {
         // drops it.
         if let Some(intent) = header.get("pendingCacheBreakIntent").and_then(Value::as_str) {
             config.cache_break_intent = Some(intent.to_owned());
-            let change = mixdog_store::schema::record::HeaderChange {
-                set: serde_json::Map::new(),
-                unset: vec!["pendingCacheBreakIntent".into()],
-                patch: Default::default(),
-            };
-            input.port.save_header(change).await.map_err(|_| refuse("the session's pending cache break could not be taken"))?;
+            drop_cache_break_intent(&input).await?;
         }
 
         let gate = self.gate_builder(&directory, &input, &cwd, &observer);
@@ -2190,6 +2188,14 @@ impl HostRunParts {
     }
 }
 
+/// Drops the one-shot compaction intent from the stored record.
+#[allow(clippy::result_large_err, reason = "Preserve the canonical structured core/provider failure by value without boxing or changing this call contract")]
+async fn drop_cache_break_intent(input: &AssembleInput<'_>) -> Result<(), TurnError> {
+    let change =
+        mixdog_store::schema::record::HeaderChange { set: serde_json::Map::new(), unset: vec!["pendingCacheBreakIntent".into()], patch: Default::default() };
+    input.port.save_header(change).await.map(|_| ()).map_err(|_| refuse("the session's pending cache break could not be taken"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2203,6 +2209,7 @@ mod tests {
                     refusal: "No applicable account has quota for this model.".into(),
                     reset_at: Some(1_900_000_000_000),
                     scope: Some(QuotaLimitScope::Account),
+                    hold: None,
                 },
                 provider: "anthropic-oauth".into(),
                 model: "claude-opus-4-6".into(),

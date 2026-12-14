@@ -154,7 +154,10 @@ export function AppShellOverlays({
     },
     [setSettingsOpen]
   );
-
+  const closeCommandSurface = () => {
+    setCommandSurface(null);
+    setCommandSurfaceSessionId('');
+  };
   return (
     <>
       {quickAccessMode && (
@@ -210,14 +213,7 @@ export function AppShellOverlays({
               overlay
               // A view that is slow to arrive (a stalled chunk on a phone) must
               // not leave the screen covered with nothing to tap.
-              onCancel={
-                commandSurface && !onboardingOpen
-                  ? () => {
-                      setCommandSurface(null);
-                      setCommandSurfaceSessionId('');
-                    }
-                  : undefined
-              }
+              onCancel={commandSurface && !onboardingOpen ? closeCommandSurface : undefined}
             />
           ) : null
         }
@@ -234,8 +230,10 @@ export function AppShellOverlays({
           if (commandSurface !== surface) return null;
 
           const isSessionScoped = surface === 'context' || surface === 'inherit';
-          const key = isSessionScoped ? `${surface}:${commandSurfaceSessionId}` : surface;
-          const sessionId = isSessionScoped ? commandSurfaceSessionId : '';
+          // A conversation's /doctor is about that conversation; Settings → Doctor names none.
+          const namesSession = isSessionScoped || surface === 'doctor';
+          const key = namesSession ? `${surface}:${commandSurfaceSessionId}` : surface;
+          const sessionId = namesSession ? commandSurfaceSessionId : '';
           const surfaceSnapshot = isSessionScoped ? (commandSurfaceLane ?? EMPTY_SNAPSHOT) : snapshot;
 
           return (
@@ -247,10 +245,7 @@ export function AppShellOverlays({
               snapshot={surfaceSnapshot}
               onInherit={surface === 'inherit' ? replaceWithInheritedSession : undefined}
               onOpenSettings={surface === 'doctor' ? openSettings : undefined}
-              onClose={() => {
-                setCommandSurface(null);
-                setCommandSurfaceSessionId('');
-              }}
+              onClose={closeCommandSurface}
             />
           );
         })}

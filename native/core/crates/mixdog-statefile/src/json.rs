@@ -106,6 +106,33 @@ pub fn json_text_problem(content: &[u8]) -> Option<String> {
     as_json_source(content, mixdog_js::v8_json_parse_error)
 }
 
+/// Why and where `JSON.parse` refuses a text, in words that quote none of it: V8's message quotes the text around the
+/// place, which can hold a credential.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JsonDamage {
+    pub reason: &'static str,
+    /// 1-based, of the text as [`parse_json_text`] decodes it.
+    pub line: usize,
+    /// 1-based, in characters.
+    pub column: usize,
+}
+
+impl std::fmt::Display for JsonDamage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} at line {} column {}", self.reason, self.line, self.column)
+    }
+}
+
+/// [`JsonDamage`] of `content`; `None` when it parses.
+pub fn json_text_damage(content: &[u8]) -> Option<JsonDamage> {
+    as_json_source(content, |text| {
+        let error = mixdog_js::json_parse(text).err()?;
+        let before = text.get(..error.at).unwrap_or(text);
+        let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+        Some(JsonDamage { reason: error.message, line: before.matches('\n').count() + 1, column: before[line_start..].chars().count() + 1 })
+    })
+}
+
 fn as_json_source<T>(content: &[u8], read: impl FnOnce(&str) -> T) -> T {
     let text = String::from_utf8_lossy(content);
     read(text.strip_prefix('\u{feff}').unwrap_or(&text))
@@ -184,6 +211,11 @@ fn report_damaged(path: &Path, reason: &str, outcome: &str) {
     mixdog_rt::node_stderr!("[state] {} is damaged ({reason}); {outcome}", path.display());
 }
 
+/// The last good copy `<file>.bak` a recovery would restore; absent while `opts.restore_backup` is off.
+fn restorable_backup<P: ReadProof>(lane: &P, path: &Path, validate: Option<Validate>, opts: &Opts) -> io::Result<Parsed> {
+    Ok(if opts.restore_backup { parse(read_or_null(lane, &backup_path(path))?, validate) } else { Parsed::Absent })
+}
+
 /// Caller holds the file's lock. The file is read again, so one another process has repaired
 /// meanwhile is kept. `keep_without_backup` leaves a damaged file in place when there is no
 /// good copy: for a file other readers treat "missing" as permissive (a deny list), moving it
@@ -194,7 +226,7 @@ fn recover<P: WriteProof>(lane: &P, path: &Path, validate: Option<Validate>, opt
         Parsed::Absent | Parsed::Unsupported => return Ok(None),
         Parsed::Damaged(reason) => reason,
     };
-    let backup = if opts.restore_backup { parse(read_or_null(lane, &backup_path(path))?, validate) } else { Parsed::Absent };
+    let backup = restorable_backup(lane, path, validate, opts)?;
     if !matches!(backup, Parsed::Ok { .. }) && opts.keep_without_backup {
         report_damaged(path, &reason, "left in place: no good copy to restore");
         return Ok(None);
@@ -222,6 +254,20 @@ pub fn peek<P: ReadProof>(lane: &P, path: &Path, validate: Option<Validate>) -> 
         Parsed::Unsupported => Peek::Unsupported,
         Parsed::Damaged(reason) => Peek::Damaged(reason),
     })
+}
+
+/// What [`read_json`] would answer for the file, touching nothing: a damaged file is answered with what its recovery would
+/// leave in its place (the last good copy `<file>.bak` while `opts.restore_backup`, else nothing), and is neither moved aside
+/// nor restored; the flag says it is damaged. A status read that must not repair reads so.
+pub fn peek_recovered<P: ReadProof>(lane: &P, path: &Path, validate: Option<Validate>, opts: &Opts) -> io::Result<(Option<Value>, bool)> {
+    match parse(read_or_null(lane, path)?, validate) {
+        Parsed::Ok { value, .. } => Ok((Some(value), false)),
+        Parsed::Absent | Parsed::Unsupported => Ok((None, false)),
+        Parsed::Damaged(_) => {
+            let backup = restorable_backup(lane, path, validate, opts)?;
+            Ok((if let Parsed::Ok { value, .. } = backup { Some(value) } else { None }, true))
+        }
+    }
 }
 
 /// `readJsonStateSync`: the validated value, or `None` (the caller's fallback) when the file is

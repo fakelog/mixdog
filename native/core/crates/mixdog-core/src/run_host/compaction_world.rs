@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mixdog_agent::compact::compactor::{Handoff, HandoffSource, PlannedHandoff};
-use mixdog_agent::env::{Clock, CompactError, SeatedRoute};
+use mixdog_agent::env::{Clock, CompactError, SeatedRoute, SummarySpendLog};
 use mixdog_agent::message::AgentMessage;
 use mixdog_ai::service::model_proxy_inline::AttachmentReader;
 use mixdog_core_api::domain::ext::DocumentText;
@@ -52,13 +52,11 @@ impl RegisteredRouteTraits {
     }
 }
 
-/// The route's provider as the compaction reads it from the session header.
 /// `isAgentOwner(session)`: the owner, trimmed and lower-cased, is `agent`. The one predicate of the
 /// run host's agent-owner gates (compaction facts, side-question capture and rebuild).
-pub(crate) fn is_agent_owner(header: &Header) -> bool {
-    header.get("owner").is_some_and(|owner| mixdog_js::js_trim(&mixdog_js::value_to_string(owner)).to_lowercase() == "agent")
-}
+pub(crate) use mixdog_store::agent_mode::is_agent_owner;
 
+/// The route's provider as the compaction reads it from the session header.
 fn route_provider(header: &Header) -> &str {
     header.get("provider").and_then(Value::as_str).map_or("", mixdog_js::js_trim)
 }
@@ -525,7 +523,7 @@ pub(crate) mod tests {
         assert_eq!(facts.redactor.redact(vec![json!({ "role": "user", "content": "s3cret" })]), [json!({ "role": "user", "content": "[redacted]" })]);
         assert_eq!(
             facts.summary.session(),
-            SessionRoute { provider: " anthropic ".into(), model: "m".into(), context_window: None, summary_model: None },
+            SessionRoute { provider: " anthropic ".into(), model: "m".into(), context_window: None, summary_model: None, account: None },
             "the summary route is the session's stored provider text"
         );
     }
@@ -604,6 +602,7 @@ pub(crate) mod tests {
                 reference_latest_attachments: false,
                 active_turn: true,
                 latest_user_prefix: "",
+                spent: None,
             })
             .await
             .unwrap();
@@ -731,7 +730,7 @@ impl HandoffSource for FoldHandoff {
         }))
     }
 
-    async fn handoff(&self, messages: &[AgentMessage], budget_tokens: u64) -> Result<Handoff, CompactError> {
+    async fn handoff(&self, messages: &[AgentMessage], budget_tokens: u64, spent: Option<&SummarySpendLog>) -> Result<Handoff, CompactError> {
         let (saved, sender) = fork_on_seated(&self.seated, self.store.compaction_fork(&self.thread));
         // The loop can settle more tool rounds after assembly. Warmth, sizing and the send
         // must all use this fold's entry, not independently look up whatever is latest.
@@ -741,7 +740,7 @@ impl HandoffSource for FoldHandoff {
             resolver: self.planned.resolver.clone(),
             config: self.planned.config.clone(),
         };
-        planned.handoff(messages, budget_tokens).await
+        planned.handoff(messages, budget_tokens, spent).await
     }
 }
 

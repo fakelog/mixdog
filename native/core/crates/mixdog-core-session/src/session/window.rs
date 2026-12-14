@@ -271,17 +271,19 @@ impl Calls {
         settled
     }
 
+    /// Whether `unit` shows a call held here.
+    fn holds_any(&self, unit: &StoredUnit) -> bool {
+        !self.by_id.is_empty() && unit.unit.items.iter().any(|item| self.held(item).is_some())
+    }
+
     /// `unit` with each of its calls held here as it stands; `None` when it shows none of them.
     pub fn settled(&self, unit: &StoredUnit) -> Option<StoredUnit> {
-        if self.by_id.is_empty() || !unit.unit.items.iter().any(|item| self.held(item).is_some()) {
-            return None;
-        }
-        Some(self.build_settled(unit))
+        self.holds_any(unit).then(|| self.build_settled(unit))
     }
 
     /// `unit` with each of its held calls applied, reusing the cached `Arc<StoredUnit>` for this overlay generation.
     pub fn settled_arc(&self, unit: &Arc<StoredUnit>) -> Arc<StoredUnit> {
-        if self.by_id.is_empty() || !unit.unit.items.iter().any(|item| self.held(item).is_some()) {
+        if !self.holds_any(unit) {
             return Arc::clone(unit);
         }
         {
@@ -1115,7 +1117,6 @@ fn classify_undo_read(thread: &ThreadId, stored: super::seams::StoredUndoRead) -
 }
 
 /// Read the undo scope for `(thread, position)` using `deps`, waiting out any rewrite hold first.
-/// Exposed for `SessionActor` / `SessionHandle` callers without editing actor or handle files.
 pub(crate) async fn read_undo_scope(
     deps: &Arc<SessionDeps>,
     thread: &ThreadId,
@@ -1175,6 +1176,25 @@ impl SessionHandle {
             None => None,
         };
         Ok(Some((stored, previous)))
+    }
+
+    /// The turns of every stored row a rewind to `stored` removes, older than the rows in view included, each once.
+    pub(crate) async fn rewound_turns(&self, stored: &super::seams::StoredRewind, cancel: &mixdog_rt::CancellationToken) -> Result<Vec<String>, CoreError> {
+        let deps = &self.deps;
+        let (store, thread, iid) = (deps.store.clone(), self.id.clone(), stored.target.iid.clone());
+        let read = mixdog_core_base::support::on_lane_wait(deps.lanes.io, cancel, move |lane| store.undo_history(lane, &thread, &iid)).await??;
+        let super::seams::StoredUndoTarget::Found { row, suffix, .. } = read.target else { return Err(super::actor::history_conflict()) };
+        // Both reads name the same cut of the same history, or the history moved between them.
+        if read.history_rev != stored.rev || row.level != stored.target.level || row.ordinal != stored.target.ordinal {
+            return Err(super::actor::history_conflict());
+        }
+        let mut turns: Vec<String> = Vec::new();
+        for turn in suffix.iter().filter_map(|row| row.record.turn.as_ref()) {
+            if !turns.iter().any(|seen| seen == turn.as_str()) {
+                turns.push(turn.as_str().to_owned());
+            }
+        }
+        Ok(turns)
     }
 
     /// `thread/rewindTargets/list`: the prompts a rewind can name, newest first, from the stored history.

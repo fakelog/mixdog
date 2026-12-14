@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use super::args::Args;
 use super::dispatch::{Answer, Env, run_scoped};
 use super::output::{Warnings, max_bytes, wrap_with_status};
-use super::roots::{abs_from, child_project_roots, find_dir_project_root, is_filesystem_root, path_key};
+use super::roots::{abs_from, child_project_roots, find_dir_project_root, is_filesystem_root, is_wildcard, path_key};
 
 /// Where a federated call finds the roots a user has told Mixdog about. The composition root
 /// supplies it to `CodeGraphTool::new`; there is deliberately no empty default, because a tool
@@ -52,16 +52,11 @@ impl TrustSnapshot {
 }
 
 /// The modes a federated call may fan out (`ROOT_FEDERATED_MODES`).
-const ROOT_FEDERATED_MODES: [&str; 10] =
-    ["overview", "symbol", "find_symbol", "symbol_search", "search", "references", "callers", "callees", "symbols", "prewarm"];
+const ROOT_FEDERATED_MODES: [&str; 8] = ["overview", "definition", "name_search", "references", "callers", "callees", "outline", "prewarm"];
 
 /// The modes whose anchors are symbols: a `file`/`files` entry equal to the cwd is scope noise
 /// for them, not an anchor (`CODE_GRAPH_SYMBOL_ANCHOR_MODES`).
-const SYMBOL_ANCHOR_MODES: [&str; 7] = ["find_symbol", "symbol_search", "search", "references", "callers", "callees", "symbols"];
-
-pub(super) fn is_wildcard(file: &str) -> bool {
-    file.contains(['*', '?', '[', ']', '{', '}'])
-}
+const SYMBOL_ANCHOR_MODES: [&str; 6] = ["definition", "name_search", "references", "callers", "callees", "outline"];
 
 fn norm(path: &Path) -> PathBuf {
     abs_from(Path::new(""), &path.to_string_lossy())
@@ -142,7 +137,7 @@ pub(super) fn drop_cwd_anchors(args: &Args, base: &Path) -> Args {
         return args.clone();
     }
     let mut next = args.clone();
-    let base_abs = abs_from(Path::new(""), &base.to_string_lossy());
+    let base_abs = norm(base);
     if let Some(file) = next.file.as_deref().map(str::trim).filter(|f| !f.is_empty())
         && abs_from(base, file) == base_abs
     {
@@ -165,7 +160,7 @@ fn anchors_are_cwd(args: &Args, base: &Path) -> bool {
     if files.is_empty() {
         return false;
     }
-    let base_abs = abs_from(Path::new(""), &base.to_string_lossy());
+    let base_abs = norm(base);
     files.iter().all(|file| {
         let file = file.trim();
         !file.is_empty() && !is_wildcard(file) && abs_from(base, file) == base_abs

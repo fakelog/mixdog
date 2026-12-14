@@ -11,10 +11,12 @@ import springWindowLoop from './skins/spring-window.webm';
 import techStudioLoop from './skins/tech-studio.webm';
 
 import {
+  blend,
   castOfColor,
   clampTransparency,
   DEFAULT_MAIN_TRANSPARENCY,
   DEFAULT_TRANSPARENCY,
+  fitInk,
   focalOfPoint,
   hslToHex,
   LEGACY_DIM_TRANSPARENCY,
@@ -25,6 +27,8 @@ import {
   type SkinTheme,
 } from './skin-color';
 import { SKIN_MANIFEST } from './skin-manifest';
+import { stylesheetColor } from './appearance/reading-surfaces';
+import { GUARD_CONTRAST } from './appearance/theme-file';
 import { subscribeUserTheme, userThemeAccent } from './appearance/user-theme';
 import { syncNativeMobileTheme } from './desktop-theme';
 import { syncSkinBootSnapshot } from './skin-boot-snapshot';
@@ -260,6 +264,8 @@ const SKIN_PROPS = [
   '--mx-skin-fill-strong-amount',
   '--mx-skin-chrome-ink',
   '--mx-skin-chrome-muted',
+  '--mx-skin-danger',
+  '--mx-skin-danger-bg',
 ];
 
 function customMeta(): CustomMeta | null {
@@ -316,7 +322,7 @@ export type SkinSettings = {
     override through the contrast guard. `none` paints the neutral theme.
     A user JSON theme's accent is the default accent (over the picture's);
     this device's accent override still wins, and the guard runs last. */
-export function skinVars(id: SkinId, settings: SkinSettings, theme: SkinTheme): Record<string, string> | null {
+export function skinVars(id: SkinId, settings: SkinSettings, theme: SkinTheme): Record<string, string> {
   const image = skinImage(id);
   const themeAccent = userThemeAccent(theme);
   const colors: { accent: string; cast: SkinCast; focal: string; picture?: string } = image
@@ -333,7 +339,19 @@ export function skinVars(id: SkinId, settings: SkinSettings, theme: SkinTheme): 
     picture: colors.picture ?? FALLBACK_PICTURE,
   });
   const percent = (amount: number) => `${Math.round(amount * 1000) / 10}%`;
+  // The destructive pair of the plate's tone (the tinted plate follows the theme), its ink fitted to read on its wash
+  // as the skin paints it: bare, and under the skin's hover and press fills.
+  const tone = image && settings.plate !== 'tint' ? settings.plate : theme;
+  const dangerBg = stylesheetColor('--mx-danger-bg', tone);
+  const filled = (amount: number) => blend(palette.chromeInk, dangerBg, Math.round(amount * 1000) / 1000);
+  const danger = fitInk(
+    stylesheetColor('--mx-danger', tone),
+    [dangerBg, filled(palette.marks.fill), filled(palette.marks.fillStrong)],
+    GUARD_CONTRAST
+  );
   return {
+    '--mx-skin-danger': danger,
+    '--mx-skin-danger-bg': dangerBg,
     '--mx-skin-image': image ? `url("${image}")` : 'none',
     '--mx-skin-pos': colors.focal,
     '--mx-skin-accent': palette.accent,
@@ -415,7 +433,7 @@ function paintCurrent(): void {
   root.dataset.mixdogSkinPlate = settings.plate;
   if (getSkinPhoto()) delete root.dataset.mixdogSkinPhoto;
   else root.dataset.mixdogSkinPhoto = 'off';
-  for (const [name, value] of Object.entries(skinVars(id, settings, currentSkinTheme()) ?? {})) {
+  for (const [name, value] of Object.entries(skinVars(id, settings, currentSkinTheme()))) {
     root.style.setProperty(name, value);
   }
 }
@@ -507,15 +525,15 @@ function extractColors(image: HTMLImageElement): {
         .padStart(2, '0')
     )
     .join('')}`;
-  if (castWeight === 0) {
-    return { accent, cast: castOfColor(accent), swatches: swatches.length ? swatches : [accent], picture };
-  }
   const hue = ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
   return {
     accent,
-    picture,
-    cast: { hue: Math.round(hue), sat: Math.round((castSat / castWeight) * 100) },
+    cast:
+      castWeight === 0
+        ? castOfColor(accent)
+        : { hue: Math.round(hue), sat: Math.round((castSat / castWeight) * 100) },
     swatches: swatches.length ? swatches : [accent],
+    picture,
   };
 }
 

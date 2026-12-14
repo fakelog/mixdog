@@ -318,17 +318,7 @@ impl ListHost {
             return Ok(LoadOutcome::NoListings);
         }
         let (loaded, seq) = self.claim(started);
-        if !loaded {
-            catalog.refresh_due().await;
-            if self.current(seq) {
-                remember_loaded_rows(catalog);
-            }
-        } else {
-            ask_overdue_non_codex(catalog);
-            if catalog.catalog().revalidate_on_open(&catalog.sources()).await && self.current(seq) {
-                remember_loaded_rows(catalog);
-            }
-        }
+        list_due(catalog, loaded, || self.current(seq)).await;
         if load_secrets && answered(&catalog.snapshot()) {
             self.adopt(seq);
         }
@@ -387,31 +377,22 @@ impl ModelListService {
                 Some(provider) => self.catalog.refresh_matching(provider).await,
                 None => self.catalog.refresh().await,
             };
-            self.remember_loaded(seq);
+            if self.current(seq) {
+                remember_loaded_rows(&self.catalog);
+            }
             self.adopt(seq);
             return;
         }
-        if !loaded {
-            self.catalog.refresh_due().await;
-            self.remember_loaded(seq);
-        } else {
-            ask_overdue_non_codex(&self.catalog);
-            if self.catalog.catalog().revalidate_on_open(&self.catalog.sources()).await {
-                self.remember_loaded(seq);
-            }
-        }
+        list_due(&self.catalog, loaded, || self.current(seq)).await;
         self.adopt(seq);
     }
 
-    /// The load's rows go to the route memo while the load is current (`catalog-load.mjs` `remember`). A host
-    /// without a provider registry has no cache sequence to outlive.
-    fn remember_loaded(&self, seq: Option<u64>) {
-        let current = match (&self.host, seq) {
+    /// Whether a load begun under `seq` is still current. A host without a provider registry has no cache sequence
+    /// to outlive.
+    fn current(&self, seq: Option<u64>) -> bool {
+        match (&self.host, seq) {
             (Some(host), Some(seq)) => host.current(seq),
             _ => true,
-        };
-        if current {
-            remember_loaded_rows(&self.catalog);
         }
     }
 
@@ -609,6 +590,7 @@ impl ModelListService {
         let developer = config.get("developer").cloned().unwrap_or(Value::Null);
         let client_mode = model_proxy_client_mode(&|name| std::env::var(name).ok());
         let facts = CatalogRowFacts::new(&self.catalog, snapshot, &self.unsupported, &config);
+        let _pass = self.catalog.pass();
         let mut rows: Vec<Value> = rows
             .iter()
             .filter(|row| provider_available(row.get("provider").and_then(Value::as_str).unwrap_or_default(), client_mode, &developer))
@@ -630,6 +612,7 @@ impl ModelListService {
 pub(super) fn loaded_rows(catalog: &CatalogService, snapshot: &CatalogSnapshot) -> Vec<Obj> {
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
+    let _pass = catalog.pass();
     for (provider, records) in &snapshot.models {
         let name = provider.as_str();
         for record in records {
@@ -645,6 +628,21 @@ pub(super) fn loaded_rows(catalog: &CatalogService, snapshot: &CatalogSnapshot) 
         }
     }
     rows
+}
+
+/// The listings a load asks for: every due provider on an unloaded cache, else the overdue ones in the background and a
+/// revalidation on open. The load's rows go to the route memo while `current` holds (`catalog-load.mjs` `remember`).
+async fn list_due(catalog: &CatalogService, loaded: bool, current: impl FnOnce() -> bool) {
+    let listed = if loaded {
+        ask_overdue_non_codex(catalog);
+        catalog.catalog().revalidate_on_open(&catalog.sources()).await
+    } else {
+        catalog.refresh_due().await;
+        true
+    };
+    if listed && current() {
+        remember_loaded_rows(catalog);
+    }
 }
 
 /// Claims overdue non-Codex providers for background refresh; Codex is revalidated on picker open through

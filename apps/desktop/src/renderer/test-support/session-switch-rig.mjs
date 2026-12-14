@@ -1,12 +1,21 @@
 // Node side of the session-switch rig: bundles session-switch-harness.jsx and the app's stylesheets, and opens them in
 // a real Chrome. Each page is a fresh renderer (its own lane store, identity baseline and geometry cache).
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
+import { build } from './cached-build.mjs';
 import puppeteer from 'puppeteer-core';
+import { testVirtualModules } from '../../../scripts/test-virtual-modules.mjs';
 import { appStyles } from './app-styles.mjs';
 
 const entry = fileURLToPath(new URL('./session-switch-harness.jsx', import.meta.url));
-const assets = { '.woff': 'dataurl', '.woff2': 'dataurl', '.ttf': 'dataurl', '.svg': 'dataurl', '.png': 'dataurl' };
+const assets = {
+  '.woff': 'dataurl',
+  '.woff2': 'dataurl',
+  '.ttf': 'dataurl',
+  '.svg': 'dataurl',
+  '.png': 'dataurl',
+  '.jpg': 'dataurl',
+  '.webm': 'empty',
+};
 
 let built;
 function bundle() {
@@ -22,11 +31,17 @@ function bundle() {
       define: { 'process.env.NODE_ENV': '"production"', 'import.meta.url': '"http://localhost/renderer/"' },
       // Shared modules read the platform at load.
       banner: { js: 'var process = { platform: "win32", env: {}, argv: [], versions: {} };' },
-      loader: { ...assets, '.css': 'empty' },
+      // The sheets the components import themselves (session-rail.css, ...) come out beside the script.
+      loader: assets,
+      // The side dock's import graph reaches main/remote-access-window.ts, whose electron import is dynamic and never runs here.
+      external: ['electron'],
       plugins: [
+        testVirtualModules,
         {
           name: 'worker-stub',
           setup(builder) {
+            builder.onResolve({ filter: /\?raw$/ }, (args) => ({ path: args.path, namespace: 'raw-stub' }));
+            builder.onLoad({ filter: /.*/, namespace: 'raw-stub' }, () => ({ contents: '', loader: 'text' }));
             builder.onResolve({ filter: /\?worker$/ }, (args) => ({ path: args.path, namespace: 'worker-stub' }));
             builder.onLoad({ filter: /.*/, namespace: 'worker-stub' }, () => ({
               contents: 'export default class {};',
@@ -35,9 +50,12 @@ function bundle() {
           },
         },
       ],
-    }).then((result) => result.outputFiles.find((file) => file.path.endsWith('.js')).text),
+    }).then((result) => ({
+      script: result.outputFiles.find((file) => file.path.endsWith('.js')).text,
+      imported: result.outputFiles.find((file) => file.path.endsWith('.css'))?.text ?? '',
+    })),
     appStyles(),
-  ]);
+  ]).then(([{ script, imported }, styles]) => [script, `${styles}\n${imported}`]);
   return built;
 }
 
@@ -55,7 +73,8 @@ export function launchSwitchBrowser() {
 }
 
 /** A fresh renderer showing one pane with a New Task draft. `run(fn, ...args)` evaluates in the page, where `rig` is
- *  the harness (`core`, `ws`, `view`, `frames`, `settle`, `wheel`). */
+ *  the harness (`core`, `ws`, `view`, `frames`, `settle`, `wheel`). The Markdown body and the page's parser are loaded
+ *  before it returns, as the app has them before it shows a transcript. */
 export async function openSwitchPage(browser, { width = 1180, height = 820 } = {}) {
   const [script, styles] = await bundle();
   // A profile of its own: what the app keeps across windows (the chat text size a case set) is not what an earlier case
@@ -82,6 +101,7 @@ export async function openSwitchPage(browser, { width = 1180, height = 820 } = {
     throw new Error(`the workspace did not mount: ${errors.join('\n') || error.message}`);
   });
   const run = (fn, ...args) => page.evaluate(fn, ...args);
+  await run(() => window.rig.loadParser());
   await run(() => window.rig.settle());
   /** What every pane paints in each of `count` frames, `act(rig)` running in the first and `at[k](rig)` in the k-th,
    *  then once more when the panes have come to rest by their own signals (the last entry; `rest: false` leaves it
@@ -109,7 +129,110 @@ export async function openSwitchPage(browser, { width = 1180, height = 820 } = {
       return window.rig.view();
     });
   };
-  return { page, errors, run, frames, act, close: () => profile.close() };
+  /** The frames Chrome composites while `during()` runs (a screencast: what is painted, every layer and veil included,
+   *  not a reading of the DOM), each `{ at, png }` with `at` its time on the page's wall clock (`rig.wallNow`). The first
+   *  is what was painted before `during` began. Frames the compositor makes faster than they are acknowledged are
+   *  dropped, never queued. */
+  const cast = async (during) => {
+    const cdp = await page.createCDPSession();
+    const shots = [];
+    let arrived = () => {};
+    cdp.on('Page.screencastFrame', ({ data, metadata, sessionId }) => {
+      shots.push({ at: metadata.timestamp * 1000, png: data });
+      arrived();
+      cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
+    });
+    /** A frame composited from now on: asked for by a pixel in the window's corner, outside every pane, that comes and
+     *  goes (a page at rest composites nothing new). The first frame a screencast sends may be one composited before. */
+    const fresh = async () => {
+      const after = await run(() => window.rig.wallNow());
+      const landed = new Promise((resolve) => {
+        arrived = () => {
+          if (shots.at(-1).at >= after) resolve();
+        };
+      });
+      await run(() => {
+        const dot = document.createElement('div');
+        dot.style.cssText = 'position:fixed;left:0;bottom:0;width:1px;height:1px;background:rgb(0 0 0 / 2%);z-index:99';
+        document.body.append(dot);
+        requestAnimationFrame(() => requestAnimationFrame(() => dot.remove()));
+      });
+      await landed;
+      arrived = () => {};
+    };
+    await cdp.send('Page.startScreencast', { format: 'png', everyNthFrame: 1 });
+    try {
+      await fresh();
+      const result = await during();
+      await fresh();
+      return { result, shots: [...shots] };
+    } finally {
+      await cdp.send('Page.stopScreencast').catch(() => {});
+      await cdp.detach().catch(() => {});
+    }
+  };
+  /** Each frame of `shots` read by its pixels: `colours` counted over `area` (by name: how many of its pixels are that
+   *  flat colour, within a channel tolerance), and the share of `compare`'s regions that differs from its frame (by name:
+   *  `{ frame, box }`, a pixel differing when a channel moves by more than 16). */
+  const pixels = (shots, { area, colours, compare = {} }) =>
+    run(
+      async (pngs, region, palette, against) => {
+        const decode = async (png) => {
+          const bytes = Uint8Array.from(atob(png), (char) => char.charCodeAt(0));
+          const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+          const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+          const context = canvas.getContext('2d', { willReadFrequently: true });
+          context.drawImage(bitmap, 0, 0);
+          return context.getImageData(0, 0, bitmap.width, bitmap.height);
+        };
+        const images = [];
+        for (const png of pngs) images.push(await decode(png));
+        const scale = images[0].width / window.innerWidth;
+        const span = (box) => ({
+          left: Math.round(box.left * scale),
+          top: Math.round(box.top * scale),
+          right: Math.round((box.left + box.width) * scale),
+          bottom: Math.round((box.top + box.height) * scale),
+        });
+        const near = (data, at, [r, g, b]) =>
+          Math.abs(data[at] - r) <= 60 && Math.abs(data[at + 1] - g) <= 60 && Math.abs(data[at + 2] - b) <= 60;
+        return images.map((image) => {
+          const { data, width } = image;
+          const counted = Object.fromEntries(Object.keys(palette).map((name) => [name, 0]));
+          const box = span(region);
+          for (let y = box.top; y < box.bottom; y += 1) {
+            for (let x = box.left; x < box.right; x += 1) {
+              const at = (y * width + x) * 4;
+              for (const [name, rgb] of Object.entries(palette)) if (near(data, at, rgb)) counted[name] += 1;
+            }
+          }
+          const differs = {};
+          for (const [name, { frame, box: where }] of Object.entries(against)) {
+            const base = images[frame].data;
+            const part = span(where);
+            let changed = 0;
+            for (let y = part.top; y < part.bottom; y += 1) {
+              for (let x = part.left; x < part.right; x += 1) {
+                const at = (y * width + x) * 4;
+                if (
+                  Math.abs(data[at] - base[at]) > 16 ||
+                  Math.abs(data[at + 1] - base[at + 1]) > 16 ||
+                  Math.abs(data[at + 2] - base[at + 2]) > 16
+                )
+                  changed += 1;
+              }
+            }
+            differs[name] = changed / Math.max(1, (part.right - part.left) * (part.bottom - part.top));
+          }
+          return { ...counted, differs };
+        });
+      },
+      shots.map((shot) => shot.png),
+      area,
+      colours,
+      compare
+    );
+  return { page, errors, run, frames, act, cast, pixels, close: () => profile.close() };
 }
 
 /** One pane's view in every frame of `frames`. */

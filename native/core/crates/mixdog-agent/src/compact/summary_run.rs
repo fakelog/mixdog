@@ -29,6 +29,9 @@ use super::summary::fit_compaction_prompt_with_budget;
 use super::summary::fit_generated_handoff_message;
 use crate::env::CompactError;
 use crate::env::CompactRoute;
+use crate::env::SummaryRouteUsed;
+use crate::env::SummarySpend;
+use crate::env::SummarySpendLog;
 use crate::message::AgentMessage;
 use crate::one_shot::CallShape;
 use crate::response::is_output_limit;
@@ -112,6 +115,33 @@ pub struct SummaryResponse {
     pub usage: Option<Usage>,
     /// The usage convention of the adapter that sent this request.
     pub input_excludes_cache: bool,
+    /// The model the provider reported serving the request; `None` when it named none.
+    pub model: Option<String>,
+}
+
+/// Enters a billed request in the pass's log as soon as it is answered, under the route and cache policy it was sent
+/// with; a request that reported no usage enters nothing.
+fn log_spend(
+    log: Option<&SummarySpendLog>,
+    response: &SummaryResponse,
+    route: (&'static str, &str, &str, bool),
+    fast: bool,
+    effort: Option<&str>,
+    cache_strategy: Option<serde_json::Value>,
+    started: tokio::time::Instant,
+) {
+    let (Some(log), Some(usage)) = (log, response.usage.as_ref()) else { return };
+    let (step, provider, model, forked) = route;
+    log.push(SummarySpend {
+        usage: usage.clone(),
+        input_excludes_cache: response.input_excludes_cache,
+        route: Some(SummaryRouteUsed { step, provider: provider.to_owned(), model: model.to_owned(), forked, stop: response.stop.as_ref().map(stop_text) }),
+        fast,
+        effort: effort.map(str::to_owned),
+        response_model: response.model.clone(),
+        cache_strategy,
+        duration_ms: Some(elapsed_ms(started)),
+    });
 }
 
 /// Sends one summary request (system prompt + user prompt, no tools) with the
@@ -405,22 +435,19 @@ fn log_route_fallback(session: Option<&str>, step: &str, provider: Option<&str>,
     );
 }
 
+fn rejected(response: &SummaryResponse, why: &str) -> String {
+    let stop = response.stop.as_ref().map_or_else(|| "unreported".to_owned(), stop_text);
+    let output_tokens = response.usage.as_ref().map_or(0, |u| u.output_tokens);
+    format!("compact summary rejected: {why} (stop={stop}, output_tokens={output_tokens}); the conversation and the previous summary are kept")
+}
+
 fn accept_isolated_summary(
     response: &SummaryResponse,
     previous: Option<&str>,
     source: &[AgentMessage],
     active_request: Option<&str>,
 ) -> Result<EnforcedSummary, (RejectionKind, SummaryFailure)> {
-    let stop = response.stop.as_ref().map_or_else(|| "unreported".to_owned(), stop_text);
-    let output_tokens = response.usage.as_ref().map_or(0, |u| u.output_tokens);
-    let reject = |kind: RejectionKind, why: &str| {
-        (
-            kind,
-            SummaryFailure::NextRoute(format!(
-                "compact summary rejected: {why} (stop={stop}, output_tokens={output_tokens}); the conversation and the previous summary are kept"
-            )),
-        )
-    };
+    let reject = |kind: RejectionKind, why: &str| (kind, SummaryFailure::NextRoute(rejected(response, why)));
     if response.tool_call {
         return Err(reject(RejectionKind::ToolCall, "the model answered with a tool call"));
     }
@@ -439,33 +466,17 @@ fn accept_isolated_summary(
     Ok(enforce_compact_summary_update(&raw, previous, source, &tail))
 }
 
+/// A fork answer that is a tool call, or empty after a usable stop, has already fallen back to the isolated request.
 fn accept_fork_summary(
     response: &SummaryResponse,
     source: &[AgentMessage],
     active_request: Option<&str>,
 ) -> Result<EnforcedSummary, (RejectionKind, SummaryFailure)> {
-    let stop = response.stop.as_ref().map_or_else(|| "unreported".to_owned(), stop_text);
-    let output_tokens = response.usage.as_ref().map_or(0, |u| u.output_tokens);
-    let reject = |kind: RejectionKind, why: &str| {
-        (
-            kind,
-            SummaryFailure::Failed(format!(
-                "compact summary rejected: {why} (stop={stop}, output_tokens={output_tokens}); the conversation and the previous summary are kept"
-            )),
-        )
-    };
-    if response.tool_call {
-        return Err(reject(RejectionKind::ToolCall, "the model answered with a tool call"));
-    }
     if !usable_fork_stop(response.stop.as_ref()) {
-        return Err(reject(RejectionKind::UnnaturalStop, "the answer did not end naturally"));
-    }
-    let raw = extract_response_text(&response.text);
-    if raw.is_empty() {
-        return Err((RejectionKind::EmptyOutput, SummaryFailure::Failed("generateFreshHandoffSummary: summary provider returned empty output".into())));
+        return Err((RejectionKind::UnnaturalStop, SummaryFailure::Failed(rejected(response, "the answer did not end naturally"))));
     }
     let tail: Vec<AgentMessage> = active_request.into_iter().map(AgentMessage::user).collect();
-    Ok(enforce_compact_summary_schema(&raw, source, &tail))
+    Ok(enforce_compact_summary_schema(&extract_response_text(&response.text), source, &tail))
 }
 
 fn add_usage(total: Option<Usage>, add: Option<&Usage>) -> Option<Usage> {
@@ -587,7 +598,8 @@ fn call_budgets(base_input_budget: u64, budget: u64, window_bound: Option<Window
 
 struct IsolatedLog<'a> {
     session: Option<&'a str>,
-    step: &'a str,
+    step: &'static str,
+    spent: Option<&'a SummarySpendLog>,
 }
 
 struct IsolatedError {
@@ -612,7 +624,7 @@ impl IsolatedError {
 /// previous summary as the context it updates.
 pub async fn generate_fresh_handoff_summary(ctx: &FreshContext<'_>, messages: &[AgentMessage], input: &HandoffInput<'_>) -> Result<Generated, SummaryFailure> {
     let mut spent = Vec::new();
-    generate_fresh_handoff_summary_inner(ctx, messages, input, None, false, None, &mut spent, IsolatedLog { session: None, step: "isolated" })
+    generate_fresh_handoff_summary_inner(ctx, messages, input, None, false, None, &mut spent, IsolatedLog { session: None, step: "isolated", spent: None })
         .await
         .map_err(|err| err.failure)
 }
@@ -725,6 +737,15 @@ async fn generate_fresh_handoff_summary_inner(
         None => send.await,
     };
     let response = result.map_err(IsolatedError::from_sender)?;
+    log_spend(
+        log.spent,
+        &response,
+        (log.step, input.provider_name.unwrap_or_default(), input.model, false),
+        input.fast,
+        Some(call.shape.effort.as_str()),
+        Some(crate::one_shot::no_prompt_cache_strategy()),
+        started,
+    );
     if let Some(call_spend) = ForkSpend::of(&response) {
         spent.push(call_spend);
     }
@@ -762,6 +783,8 @@ pub struct ForkRequest {
     /// Tokens of the forked messages plus the tool-schema reserve.
     pub prompt_tokens: u64,
     pub shared_prefix_messages: usize,
+    /// The `cacheStrategy` the saved request, so its fork, is sent with.
+    pub cache_strategy: Option<serde_json::Value>,
 }
 
 #[async_trait]
@@ -799,25 +822,28 @@ impl ForkSpend {
         response.usage.clone().map(|usage| Self { usage, input_excludes_cache: response.input_excludes_cache })
     }
 
-    /// The usage as an adapter of the other convention would report it: an input that leaves the cache out gains its
-    /// cache reads and writes, one that counts them loses them.
     fn restated(self, input_excludes_cache: bool) -> Usage {
-        let mut usage = self.usage;
-        let cache = usage.cache_read_tokens + usage.cache_write_tokens;
-        match (self.input_excludes_cache, input_excludes_cache) {
-            (true, false) => usage.input_tokens += cache,
-            (false, true) => usage.input_tokens = usage.input_tokens.saturating_sub(cache),
-            _ => {}
-        }
-        usage
+        restated_usage(self.usage, self.input_excludes_cache, input_excludes_cache)
     }
+}
+
+/// `usage`, reported in the `from` convention, as an adapter of the `to` convention would report it: an input that leaves
+/// the cache out gains its cache reads and writes, one that counts them loses them.
+pub fn restated_usage(mut usage: Usage, from_excludes_cache: bool, to_excludes_cache: bool) -> Usage {
+    let cache = usage.cache_read_tokens + usage.cache_write_tokens;
+    match (from_excludes_cache, to_excludes_cache) {
+        (true, false) => usage.input_tokens += cache,
+        (false, true) => usage.input_tokens = usage.input_tokens.saturating_sub(cache),
+        _ => {}
+    }
+    usage
 }
 
 /// Summarizes through a fork of the session's cached request. A fork that
 /// cannot run, errors, answers with a tool call or yields no summary text falls back, and one that reached the
 /// route says so: the route has had its request. A terminal refusal does not fall back.
 pub async fn summarize_on_shared_prefix(fork: &dyn ForkSource, route: &SummaryRoute, conversation_input: &[AgentMessage]) -> Result<Forked, SummaryFailure> {
-    summarize_on_shared_prefix_inner(fork, route, conversation_input, None, None).await
+    summarize_on_shared_prefix_inner(fork, route, conversation_input, None, None, None).await
 }
 
 async fn summarize_on_shared_prefix_inner(
@@ -826,6 +852,7 @@ async fn summarize_on_shared_prefix_inner(
     conversation_input: &[AgentMessage],
     active_request: Option<&str>,
     session: Option<&str>,
+    spent: Option<&SummarySpendLog>,
 ) -> Result<Forked, SummaryFailure> {
     let Some(request) = fork.request() else {
         return Ok(Forked::Fallback { reason: "no_settled_request", spent: None, sent: false, message: None });
@@ -870,29 +897,17 @@ async fn summarize_on_shared_prefix_inner(
             return Ok(Forked::Fallback { reason: "error", spent: None, sent: true, message });
         }
     };
+    log_spend(spent, &response, (route.step.name(), &route.provider_name, &route.model, true), route.fast, None, request.cache_strategy.clone(), started);
+    let fall_back = |kind: RejectionKind, reason: &'static str| -> Result<Forked, SummaryFailure> {
+        log_summary_rejected(session, route.step.name(), Some(&route.provider_name), &route.model, RequestKind::Fork, kind, &response);
+        log_route_fallback(session, route.step.name(), Some(&route.provider_name), &route.model, RequestKind::Fork, FailureReason::Rejected(kind).as_str());
+        Ok(Forked::Fallback { reason, spent: ForkSpend::of(&response), sent: true, message: None })
+    };
     if response.tool_call {
-        log_summary_rejected(session, route.step.name(), Some(&route.provider_name), &route.model, RequestKind::Fork, RejectionKind::ToolCall, &response);
-        log_route_fallback(
-            session,
-            route.step.name(),
-            Some(&route.provider_name),
-            &route.model,
-            RequestKind::Fork,
-            FailureReason::Rejected(RejectionKind::ToolCall).as_str(),
-        );
-        return Ok(Forked::Fallback { reason: "tool_call", spent: ForkSpend::of(&response), sent: true, message: None });
+        return fall_back(RejectionKind::ToolCall, "tool_call");
     }
     if usable_fork_stop(response.stop.as_ref()) && extract_response_text(&response.text).is_empty() {
-        log_summary_rejected(session, route.step.name(), Some(&route.provider_name), &route.model, RequestKind::Fork, RejectionKind::EmptyOutput, &response);
-        log_route_fallback(
-            session,
-            route.step.name(),
-            Some(&route.provider_name),
-            &route.model,
-            RequestKind::Fork,
-            FailureReason::Rejected(RejectionKind::EmptyOutput).as_str(),
-        );
-        return Ok(Forked::Fallback { reason: "empty", spent: ForkSpend::of(&response), sent: true, message: None });
+        return fall_back(RejectionKind::EmptyOutput, "empty");
     }
     let accepted = accept_fork_summary(&response, conversation_input, active_request).map_err(|(kind, failure)| {
         log_summary_rejected(session, route.step.name(), Some(&route.provider_name), &route.model, RequestKind::Fork, kind, &response);
@@ -929,6 +944,8 @@ pub struct SummarizeContext<'a> {
     /// `handoffTimeoutMs`: per-call deadline for the fork and the isolated request;
     /// `None` is [`HANDOFF_TIMEOUT_MAX_MS`].
     pub timeout_ms: Option<u64>,
+    /// Where each billed request is entered as it is answered; `None` keeps none.
+    pub spent: Option<&'a SummarySpendLog>,
 }
 
 /// `future` under one per-call summary deadline (`AbortSignal.timeout`): past it this route fails
@@ -955,7 +972,7 @@ async fn fork_on_route(
     route: &SummaryRoute,
     session: Option<&str>,
 ) -> Result<Result<Generated, Unforked>, (FailureReason, SummaryFailure)> {
-    match before_deadline(deadline(cx), summarize_on_shared_prefix_inner(cx.fork, route, cx.conversation_input, cx.active_request, session)).await {
+    match before_deadline(deadline(cx), summarize_on_shared_prefix_inner(cx.fork, route, cx.conversation_input, cx.active_request, session, cx.spent)).await {
         Err(timeout_failure) => Err((FailureReason::Timeout, timeout_failure)),
         Ok(Err(failure)) => Err((FailureReason::from_sender(&failure), failure)),
         Ok(Ok(Forked::Generated(done))) => Ok(Ok(done)),
@@ -1026,17 +1043,24 @@ async fn isolated_on_route(
         trim_oldest,
         trim_plan,
         route_spend,
-        IsolatedLog { session, step: route.step.name() },
+        IsolatedLog { session, step: route.step.name(), spent: cx.spent },
     )
     .await?;
     Ok(Generated { mode: "isolated", shared_prefix_fallback: Some(unforked_reason), ..generated })
 }
 
+/// What the plan wrote on `route`, with what the requests before it spent.
+fn written(route: SummaryRoute, mut done: Generated, prior_spend: Vec<ForkSpend>) -> (RouteStep, Generated) {
+    merge_prior_spend(&mut done, prior_spend);
+    (route.step, Generated { provider_name: route.provider_name, model: route.model, ..done })
+}
+
 /// Tries the plan's fork, then its routes in order, each with one request. A route that is out of
 /// quota, unavailable, timed out, overflowing, or returns a refused/empty/truncated
 /// isolated answer fails that route and falls to the next distinct route;
-/// cancellation and non-route failures end the compaction immediately. When no route's window
-/// holds the whole history, so that none was sent anything, the first that holds its newest part is sent that.
+/// cancellation and non-route failures end the compaction immediately. When no route writes a
+/// summary from the whole history, each untouched route whose window was too small is tried in
+/// order with older read/grep bodies trimmed to its budget and then its oldest records omitted.
 pub async fn summarize_on_plan(cx: &SummarizeContext<'_>, plan: &Plan) -> Result<(RouteStep, Generated), CompactError> {
     summarize_on_plan_with_trim_plan(cx, plan, None).await
 }
@@ -1049,12 +1073,11 @@ pub(crate) async fn summarize_on_plan_with_trim_plan(
     let warm = cx.fork.warm();
     let session = cx.resolver.session_id();
     let mut tried: HashSet<(String, String)> = HashSet::new();
-    let mut failure: Option<CompactError> = None;
+    let mut sent_failure: Option<CompactError> = None;
+    let mut unsent_failure: Option<CompactError> = None;
     let mut prior_spend: Vec<ForkSpend> = Vec::new();
     // The routes the whole history did not fit, so were sent nothing, in the order tried.
     let mut overflowed: Vec<(SummaryRoute, &'static str)> = Vec::new();
-    // A request reached some route: the history fits a window, and nothing of it is left out.
-    let mut sent_any = false;
     let unanswered = |not_forked: &Unforked, route: &SummaryRoute| {
         CompactError::RouteFailed(
             not_forked.message.clone().unwrap_or_else(|| format!("compact summary rejected: {}", not_forked.reason)),
@@ -1072,23 +1095,21 @@ pub(crate) async fn summarize_on_plan_with_trim_plan(
     if plan.fork_first {
         match cx.resolver.resolve(RouteStep::Session).await {
             Ok(Some(route)) => match fork_on_route(cx, &route, session).await {
-                Ok(Ok(done)) => return Ok((route.step, Generated { provider_name: route.provider_name, model: route.model, ..done })),
+                Ok(Ok(done)) => return Ok(written(route, done, prior_spend)),
                 Ok(Err(not_forked)) => {
                     if let Some(spent) = not_forked.spent.clone() {
                         prior_spend.push(spent);
                     }
                     if not_forked.sent {
-                        sent_any = true;
                         tried.insert((route.provider_name.clone(), route.model.clone()));
-                        failure = Some(unanswered(&not_forked, &route));
+                        sent_failure = Some(unanswered(&not_forked, &route));
                     }
                     unforked_reason = Some(not_forked.reason);
                 }
                 Err((reason, error)) if matches!(error, SummaryFailure::NextRoute(_) | SummaryFailure::Overflow(_)) => {
                     log_route_fallback(session, route.step.name(), Some(&route.provider_name), &route.model, RequestKind::Fork, reason.as_str());
-                    sent_any = true;
                     tried.insert((route.provider_name.clone(), route.model.clone()));
-                    failure = Some(on_route(error, &route));
+                    sent_failure = Some(on_route(error, &route));
                     unforked_reason = Some("timeout");
                 }
                 Err((_, error)) => return Err(on_route(error, &route)),
@@ -1096,7 +1117,7 @@ pub(crate) async fn summarize_on_plan_with_trim_plan(
             Ok(None) => {}
             Err(error) if matches!(error, SummaryFailure::NextRoute(_)) => {
                 log_route_fallback(session, RouteStep::Session.name(), None, "unresolved", RequestKind::Fork, FailureReason::ProviderUnavailable.as_str());
-                failure = Some(error.into());
+                sent_failure = Some(error.into());
             }
             Err(error) => return Err(error.into()),
         }
@@ -1106,7 +1127,7 @@ pub(crate) async fn summarize_on_plan_with_trim_plan(
             Ok(route) => route,
             Err(error) if matches!(error, SummaryFailure::NextRoute(_)) => {
                 log_route_fallback(session, step.name(), None, "unresolved", RequestKind::Isolated, FailureReason::ProviderUnavailable.as_str());
-                failure = Some(error.into());
+                sent_failure = Some(error.into());
                 continue;
             }
             Err(error) => return Err(error.into()),
@@ -1120,25 +1141,20 @@ pub(crate) async fn summarize_on_plan_with_trim_plan(
             reason
         } else if warm {
             match fork_on_route(cx, &route, session).await {
-                Ok(Ok(mut done)) => {
-                    merge_prior_spend(&mut done, prior_spend);
-                    return Ok((route.step, Generated { provider_name: route.provider_name, model: route.model, ..done }));
-                }
+                Ok(Ok(done)) => return Ok(written(route, done, prior_spend)),
                 Ok(Err(not_forked)) => {
                     if let Some(spent) = not_forked.spent.clone() {
                         prior_spend.push(spent);
                     }
                     if not_forked.sent {
-                        sent_any = true;
-                        failure = Some(unanswered(&not_forked, &route));
+                        sent_failure = Some(unanswered(&not_forked, &route));
                         continue;
                     }
                     not_forked.reason
                 }
                 Err((reason, error)) if matches!(error, SummaryFailure::NextRoute(_) | SummaryFailure::Overflow(_)) => {
                     log_route_fallback(session, route.step.name(), Some(&route.provider_name), &route.model, RequestKind::Fork, reason.as_str());
-                    sent_any = true;
-                    failure = Some(on_route(error, &route));
+                    sent_failure = Some(on_route(error, &route));
                     continue;
                 }
                 Err((_, error)) => return Err(on_route(error, &route)),
@@ -1147,16 +1163,16 @@ pub(crate) async fn summarize_on_plan_with_trim_plan(
             "cold_cache"
         };
         match isolated_on_route(cx, &route, reason, false, None, &mut route_spend, session).await {
-            Ok(mut done) => {
-                merge_prior_spend(&mut done, prior_spend);
-                return Ok((route.step, Generated { provider_name: route.provider_name, model: route.model, ..done }));
-            }
+            Ok(done) => return Ok(written(route, done, prior_spend)),
             Err(err) if matches!(err.failure, SummaryFailure::NextRoute(_) | SummaryFailure::Overflow(_)) => {
                 prior_spend.extend(route_spend);
                 log_route_fallback(session, route.step.name(), Some(&route.provider_name), &route.model, RequestKind::Isolated, err.reason.as_str());
                 let unfit = err.unsent && matches!(err.failure, SummaryFailure::Overflow(_));
-                sent_any |= !err.unsent;
-                failure = Some(on_route(err.failure, &route));
+                if err.unsent {
+                    unsent_failure = Some(on_route(err.failure, &route));
+                } else {
+                    sent_failure = Some(on_route(err.failure, &route));
+                }
                 if unfit {
                     overflowed.push((route, reason));
                 }
@@ -1164,28 +1180,25 @@ pub(crate) async fn summarize_on_plan_with_trim_plan(
             Err(err) => return Err(on_route(err.failure, &route)),
         }
     }
-    // Only a history no route was sent is cut: its older read and grep bodies first, down to the route's own budget,
-    // then its oldest records; the first route sent that is the last.
-    for (route, reason) in overflowed.into_iter().take_while(|_| !sent_any) {
+    // When no route wrote the whole history, try each untouched route whose window was too small:
+    // its older read and grep bodies trimmed down to the route's budget first, then its oldest records.
+    for (route, reason) in overflowed {
         let mut route_spend: Vec<ForkSpend> = Vec::new();
         match isolated_on_route(cx, &route, reason, true, trim_plan, &mut route_spend, session).await {
-            Ok(mut done) => {
-                merge_prior_spend(&mut done, prior_spend);
-                return Ok((route.step, Generated { provider_name: route.provider_name, model: route.model, ..done }));
-            }
+            Ok(done) => return Ok(written(route, done, prior_spend)),
             Err(err) if matches!(err.failure, SummaryFailure::NextRoute(_) | SummaryFailure::Overflow(_)) => {
                 prior_spend.extend(route_spend);
                 log_route_fallback(session, route.step.name(), Some(&route.provider_name), &route.model, RequestKind::Isolated, err.reason.as_str());
-                let unsent = err.unsent;
-                failure = Some(on_route(err.failure, &route));
-                if !unsent {
-                    break;
+                if err.unsent {
+                    unsent_failure = Some(on_route(err.failure, &route));
+                } else {
+                    sent_failure = Some(on_route(err.failure, &route));
                 }
             }
             Err(err) => return Err(on_route(err.failure, &route)),
         }
     }
-    Err(failure.unwrap_or_else(|| CompactError::Failed("compact summary route unavailable".into())))
+    Err(sent_failure.or(unsent_failure).unwrap_or_else(|| CompactError::Failed("compact summary route unavailable".into())))
 }
 
 #[cfg(test)]
@@ -1345,6 +1358,7 @@ mod tests {
             stop: Some(StopReason::EndTurn),
             usage: Some(Usage { input_tokens, output_tokens, ..Usage::default() }),
             input_excludes_cache: false,
+            model: None,
         })
     }
 
@@ -1377,6 +1391,7 @@ mod tests {
                     stop: Some(StopReason::EndTurn),
                     usage: Some(Usage { input_tokens: 10, output_tokens: 5, ..Usage::default() }),
                     input_excludes_cache: false,
+                    model: None,
                 },
                 "rejected:tool_call",
             ),
@@ -1389,6 +1404,7 @@ mod tests {
                     stop: Some(StopReason::MaxTokens),
                     usage: Some(Usage { input_tokens: 10, output_tokens: 99, ..Usage::default() }),
                     input_excludes_cache: false,
+                    model: None,
                 },
                 "rejected:output_limit",
             ),
@@ -1401,6 +1417,7 @@ mod tests {
                     stop: Some(StopReason::Refusal),
                     usage: Some(Usage { input_tokens: 10, output_tokens: 12, ..Usage::default() }),
                     input_excludes_cache: false,
+                    model: None,
                 },
                 "rejected:unnatural_stop",
             ),
@@ -1413,6 +1430,7 @@ mod tests {
                     stop: Some(StopReason::Other("PROVIDER_SECRET_STOP_TEXT".into())),
                     usage: Some(Usage { input_tokens: 10, output_tokens: 7, ..Usage::default() }),
                     input_excludes_cache: false,
+                    model: None,
                 },
                 "rejected:unnatural_stop",
             ),
@@ -1425,6 +1443,7 @@ mod tests {
                     stop: Some(StopReason::EndTurn),
                     usage: Some(Usage { input_tokens: 10, output_tokens: 0, ..Usage::default() }),
                     input_excludes_cache: false,
+                    model: None,
                 },
                 "rejected:empty_output",
             ),
@@ -1452,6 +1471,7 @@ mod tests {
                 conversation_input: &messages,
                 active_request: None,
                 timeout_ms: None,
+                spent: None,
             };
 
             let (step, _) = summarize_on_plan(&cx, &plan(SummaryMode::Maintainer, false)).await.expect("session recovers");
@@ -1546,6 +1566,7 @@ mod tests {
             conversation_input: &messages,
             active_request: None,
             timeout_ms: None,
+            spent: None,
         };
 
         let (step, got) = summarize_on_plan(&cx, &plan(SummaryMode::Session, false)).await.expect("one call summarizes whole backlog");
@@ -1586,6 +1607,7 @@ mod tests {
             conversation_input: messages,
             active_request: None,
             timeout_ms: None,
+            spent: None,
         }
     }
 
@@ -1669,6 +1691,7 @@ mod tests {
             stop: Some(StopReason::MaxTokens),
             usage: Some(Usage { input_tokens: 400, output_tokens: 99, ..Usage::default() }),
             input_excludes_cache: false,
+            model: None,
         });
         for reply in [truncated, StepReply::Err(SummaryFailure::Overflow("prompt is too long".into()))] {
             let session = Arc::new(QueueSender::new(vec![reply]));
@@ -1685,7 +1708,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_history_one_route_was_sent_whole_is_not_sent_trimmed_to_a_smaller_route() {
+    async fn when_a_wider_route_fails_a_smaller_untouched_route_summarizes_the_trimmed_history() {
         let owner = ProviderId::from("test");
         let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
         let fresh = FreshContext {
@@ -1693,19 +1716,89 @@ mod tests {
             attachments: &NoAttachments,
         };
         let messages = six_records();
-        let cheap = Arc::new(QueueSender::new(vec![]));
-        let session = Arc::new(QueueSender::new(vec![StepReply::Err(SummaryFailure::NextRoute("503 unavailable".into()))]));
+        let maint = Arc::new(QueueSender::new(vec![StepReply::Err(SummaryFailure::NextRoute(
+            "The plan limit is reached and credit use is off. Turn on credit use or wait for the limit to reset.".into(),
+        ))]));
+        let session = Arc::new(QueueSender::new(vec![ok_response(valid_summary("SESSION_TRIMMED_FALLBACK"), 400, 50)]));
         let resolver = StaticResolver {
-            session: Some("sess-no-trim"),
+            session: Some("sess-fallback-trimmed"),
             routes: vec![
-                RouteEntry { step: RouteStep::Maintainer, provider: "p-cheap", model: "cheap-m", context_window: 3_000, sender: cheap.clone() },
-                RouteEntry { step: RouteStep::Session, provider: "p-main", model: "main-m", context_window: 20_000, sender: session.clone() },
+                RouteEntry { step: RouteStep::Maintainer, provider: "p-wide", model: "wide-m", context_window: 20_000, sender: maint.clone() },
+                RouteEntry { step: RouteStep::Session, provider: "p-main", model: "main-m", context_window: 3_000, sender: session.clone() },
             ],
         };
 
-        let outcome = summarize_on_plan(&plan_context(&fresh, &resolver, &messages), &plan(SummaryMode::Maintainer, false)).await;
+        let (step, got) =
+            summarize_on_plan(&plan_context(&fresh, &resolver, &messages), &plan(SummaryMode::Maintainer, false)).await.expect("session recovers with trim");
 
-        assert!(outcome.is_err());
-        assert_eq!((cheap.prompts().len(), session.prompts().len()), (0, 1));
+        assert_eq!(step, RouteStep::Session);
+        assert_eq!(got.summary, valid_summary("SESSION_TRIMMED_FALLBACK"));
+        assert_eq!((maint.prompts().len(), session.prompts().len()), (1, 1));
+        assert!(session.prompts()[0].contains("MSG_SIX"));
+        assert!(!session.prompts()[0].contains("MSG_ONE"));
+    }
+
+    #[tokio::test]
+    async fn when_no_route_holds_the_history_a_trimmed_route_failure_falls_back_to_the_next_route() {
+        let owner = ProviderId::from("test");
+        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
+        let fresh = FreshContext {
+            tail: TailContext { meter: &meter, rows: &RawRows, archive: &NoArchive, redactor: &NoRedaction, preview: true },
+            attachments: &NoAttachments,
+        };
+        let messages = six_records();
+        let maint = Arc::new(QueueSender::new(vec![StepReply::Err(SummaryFailure::NextRoute(
+            "The plan limit is reached and credit use is off. Turn on credit use or wait for the limit to reset.".into(),
+        ))]));
+        let session = Arc::new(QueueSender::new(vec![ok_response(valid_summary("NEXT_TRIMMED_SUMMARY"), 400, 50)]));
+        let resolver = StaticResolver {
+            session: Some("sess-trim-fallback"),
+            routes: vec![
+                RouteEntry { step: RouteStep::Maintainer, provider: "p-cheap", model: "cheap-m", context_window: 3_000, sender: maint.clone() },
+                RouteEntry { step: RouteStep::Session, provider: "p-main", model: "main-m", context_window: 4_000, sender: session.clone() },
+            ],
+        };
+
+        let (step, got) =
+            summarize_on_plan(&plan_context(&fresh, &resolver, &messages), &plan(SummaryMode::Maintainer, false)).await.expect("next route recovers with trim");
+
+        assert_eq!(step, RouteStep::Session);
+        assert_eq!(got.summary, valid_summary("NEXT_TRIMMED_SUMMARY"));
+        assert_eq!((maint.prompts().len(), session.prompts().len()), (1, 1));
+        assert!(session.prompts()[0].contains("MSG_SIX"));
+        assert!(!session.prompts()[0].contains("MSG_ONE"));
+    }
+
+    #[tokio::test]
+    async fn when_trimmed_fallback_overflows_locally_prior_quota_failure_is_preserved() {
+        let owner = ProviderId::from("test");
+        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
+        let fresh = FreshContext {
+            tail: TailContext { meter: &meter, rows: &RawRows, archive: &NoArchive, redactor: &NoRedaction, preview: true },
+            attachments: &NoAttachments,
+        };
+        let messages = six_records();
+        let maint = Arc::new(QueueSender::new(vec![StepReply::Err(SummaryFailure::NextRoute(
+            "The plan limit is reached and credit use is off. Turn on credit use or wait for the limit to reset.".into(),
+        ))]));
+        let session = Arc::new(QueueSender::new(vec![ok_response(valid_summary("NEVER_SENT"), 400, 50)]));
+        let resolver = StaticResolver {
+            session: Some("sess-preserve-quota"),
+            routes: vec![
+                RouteEntry { step: RouteStep::Maintainer, provider: "p-cheap", model: "cheap-m", context_window: 3_000, sender: maint.clone() },
+                RouteEntry { step: RouteStep::Session, provider: "p-tiny", model: "tiny-m", context_window: 100, sender: session.clone() },
+            ],
+        };
+
+        let err = summarize_on_plan(&plan_context(&fresh, &resolver, &messages), &plan(SummaryMode::Maintainer, false)).await.expect_err("both routes fail");
+
+        assert_eq!((maint.prompts().len(), session.prompts().len()), (1, 0));
+        match err {
+            CompactError::RouteFailed(message, route) => {
+                assert!(message.contains("plan limit is reached"), "unexpected message: {message}");
+                assert_eq!(route.model, "cheap-m");
+            }
+            other => panic!("expected maintainer RouteFailed, got {other:?}"),
+        }
     }
 }

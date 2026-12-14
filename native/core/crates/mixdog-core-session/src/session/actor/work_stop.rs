@@ -210,14 +210,20 @@ impl SessionActor {
             return;
         };
         let previous = index.checked_sub(1).map(|i| window[i].item.id().clone());
+        let taken = self.turns_from(ordinal);
         let record = Record::Rewind(RewindRecord { to_ordinal: ordinal, reason: RewindReason::Rewind, op: None });
         self.transcript_rewritten = true;
         self.deps.side.forget(&self.id, crate::session::turn_ops::SideEnd::Transcript);
         let note = self.history_reset(HistoryResetReason::Rewind, previous);
+        // The rewind and the loop the stopped turn opened, which leaves with that turn, are one unit.
+        self.outbox.begin_unit(false);
         self.accept_record(record, Class::Normal, Display::None, vec![note], Vec::new());
         if let Some(reset) = self.provider_state_change(None) {
             self.accept_record(reset, Class::Normal, Display::None, Vec::new(), Vec::new());
         }
+        self.remove_turns_loop(&|turn| taken.contains(turn));
+        self.outbox.end_unit();
+        self.reshow_owner_opens(ordinal, &|turn| turn.is_some_and(|turn| taken.contains(turn)));
     }
 
     pub(super) fn stop_queued(&mut self, qid: &str, canceller: &str) -> Option<(Option<String>, StopWait)> {
@@ -681,11 +687,7 @@ impl SessionActor {
             return;
         }
         // An Agent's turn ended by its user is the live parent signal for the agent jobs it started (`abortSession`).
-        let mut header = (**self.cell.header.load()).clone();
-        if !header.contains_key("id") {
-            header.insert("id".into(), json!(self.id));
-        }
-        if mixdog_core_base::quota_resume::is_agent_only_session(&Value::Object(header)) {
+        if self.agent_only() {
             self.deps.agent_signals.agent_turn_aborted(self.id.as_str());
         }
     }

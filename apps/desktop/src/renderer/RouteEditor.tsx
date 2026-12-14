@@ -18,6 +18,7 @@ import {
   routeSheetRows,
   type RouteSheetPane,
 } from './route-editor-logic';
+import { isPersistentEffort } from './persistent-effort';
 import type { RouteAutoEffort, RouteSessionChoice } from './route-editor-panes';
 import { RouteRow, RouteSheetRows, RouteTrigger, routeMorphStyle } from './route-editor-sheet';
 import { useSubmenu } from './submenu';
@@ -98,6 +99,8 @@ interface RouteEditorProps {
   onOpenSheet?: () => void;
   /** A conversation's workflow and delegation mode: rows below a separator. */
   sessionChoices?: RouteSessionChoice[];
+  /** The account the route sends through, for a provider with two or more: a row after the model's settings. */
+  accountChoice?: RouteSessionChoice;
   /** The trigger is the session panel's row of this name (RouteTrigger). */
   triggerRowLabel?: string;
 }
@@ -225,6 +228,7 @@ export function RouteEditor({
   align = 'start',
   dropdown = false,
   sessionChoices = [],
+  accountChoice,
   triggerRowLabel,
 }: RouteEditorProps) {
   const surfaceActive = useSurfaceActive();
@@ -255,6 +259,7 @@ export function RouteEditor({
   });
   const sheetHeight =
     routeRowsHeight +
+    (accountChoice ? ROUTE_SHEET_ROW_HEIGHT : 0) +
     (sessionChoices.length ? sessionChoices.length * ROUTE_SHEET_ROW_HEIGHT + ROUTE_SEPARATOR_HEIGHT : 0);
   const sheetState = useRouteSheet({
     dropdown,
@@ -263,7 +268,11 @@ export function RouteEditor({
     placement,
     align,
     sheetHeight,
-    effortCount: effortOptions.length + (autoEffort && !autoEffort.unavailable ? 1 : 0),
+    // The Persistent stop's separator counts as one more row of the pane's height cap.
+    effortCount:
+      effortOptions.length +
+      (autoEffort && !autoEffort.unavailable ? 1 : 0) +
+      (effortOptions.some((option) => isPersistentEffort(option.value)) ? 1 : 0),
     surfaceActive,
     onOpenSheet,
   });
@@ -311,7 +320,7 @@ export function RouteEditor({
     closePane,
     sheet,
     optionFlyout,
-    sessionChoices,
+    sessionChoices: accountChoice ? [accountChoice, ...sessionChoices] : sessionChoices,
     parameterRows,
     modelParameters,
     tuningDisabled,
@@ -429,6 +438,7 @@ export function RouteEditor({
                 rows={rows}
                 triggerModel={triggerModel}
                 effortLabel={effortLabel}
+                persistentEffort={!autoEffortOn && isPersistentEffort(effort)}
                 contextTokens={contextTokens}
                 parameterRows={parameterRows}
                 modelParameters={modelParameters}
@@ -437,6 +447,7 @@ export function RouteEditor({
                 daybreakRow={daybreakRow}
                 daybreakOn={daybreakOn}
                 tuningDisabled={tuningDisabled}
+                accountChoice={accountChoice}
                 sessionChoices={sessionChoices}
                 plainItem={submenu.item()}
                 onChangeModelParameter={onChangeModelParameter}

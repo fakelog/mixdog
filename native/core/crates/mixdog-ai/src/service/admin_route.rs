@@ -27,16 +27,7 @@ pub fn clean(v: Option<&Value>) -> String {
     }
 }
 
-/// JS truthiness of an optional value.
-pub fn truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
-        Some(_) => true,
-    }
-}
+pub use mixdog_js::truthy_opt as truthy;
 
 /// `Number(v)` of an optional value (`Number(undefined)` is NaN).
 pub fn number(v: Option<&Value>) -> f64 {
@@ -71,10 +62,6 @@ fn is_undefined_or_null(v: Option<&Value>) -> bool {
 
 pub use crate::effort::normalize_effort_input;
 pub use crate::effort::normalize_saved_effort;
-
-fn opt_str(v: Option<String>) -> Value {
-    v.map_or(Value::Null, Value::String)
-}
 
 // context window
 
@@ -381,7 +368,7 @@ pub fn resolve_route(config: &Obj, request: &Obj, is_known: &dyn Fn(&str, &Obj) 
         route.insert("provider".into(), Value::String(provider));
         route.insert("model".into(), Value::String(model));
         route.insert("preset".into(), preset.cloned().unwrap_or(Value::Null));
-        route.insert("effort".into(), opt_str(effort));
+        route.insert("effort".into(), Value::from(effort));
         route.insert("fast".into(), Value::Bool(fast_value));
         effort_auto.write_to(&mut route);
         route.insert("modelParameters".into(), Value::Object(params));
@@ -397,6 +384,11 @@ pub fn resolve_route(config: &Obj, request: &Obj, is_known: &dyn Fn(&str, &Obj) 
             if let Some(v) = request.get(key) {
                 route.insert(key.into(), v.clone());
             }
+        }
+        let request_value = Value::Object(request.clone());
+        let account = if request.contains_key("account") { route_account(&request_value) } else { preset.and_then(route_account) };
+        if let Some(account) = account {
+            route.insert("account".into(), Value::String(account));
         }
         route
     };
@@ -467,7 +459,7 @@ pub fn save_model_settings(config: &mut Obj, route: &Obj, fast_capable: bool) {
     } else if (10.0..=100.0).contains(&requested) && !is_default {
         next.insert("contextPercent".into(), jnum(percent));
         del(&mut next, "contextTokens");
-    } else {
+    } else if route.contains_key("contextPercent") || route.contains_key("contextTokens") {
         del(&mut next, "contextPercent");
         del(&mut next, "contextTokens");
     }
@@ -541,7 +533,52 @@ fn workflow_leaf(route: &Value, fallback: &Value, infer_auto_from_effort: bool) 
     if let Some(t) = tokens {
         out.insert("contextTokens".into(), jnum(t));
     }
+    if let Some(account) = route_account(route) {
+        out.insert("account".into(), Value::String(account));
+    }
     Ok(Some(Value::Object(out)))
+}
+
+/// The provider account a route is pinned to: a non-empty id, else none (`null` and `""` clear a pin).
+pub fn route_account(route: &Value) -> Option<String> {
+    route.get("account").and_then(Value::as_str).map(js_trim).filter(|account| !account.is_empty()).map(str::to_owned)
+}
+
+/// A copy of a route's primary model, as a session is created or a call sent on it: `provider` and
+/// `model` as stored, then what the route sets of effort, `fast`, the effort-auto switch, model
+/// parameters and the account pin. Every copy of a primary goes through here, so a field a route
+/// gains reaches them all. A fallback entry is not a primary and keeps no pin
+/// ([`normalize_workflow_route`] strips it).
+pub fn primary_route_fields(route: &Obj) -> Obj {
+    let mut out = Obj::new();
+    for key in ["provider", "model"] {
+        out.insert(key.into(), route.get(key).cloned().unwrap_or(Value::Null));
+    }
+    if let Some(effort) = route.get("effort").filter(|effort| effort.as_str().is_some_and(|text| !text.is_empty())) {
+        out.insert("effort".into(), effort.clone());
+    }
+    if let Some(fast) = route.get("fast").filter(|fast| fast.is_boolean()) {
+        out.insert("fast".into(), fast.clone());
+    }
+    crate::effort::EffortAuto::carry_field_map(route, &mut out);
+    if let Some(parameters) = route.get("modelParameters").filter(|parameters| parameters.is_object() || parameters.is_array()) {
+        out.insert("modelParameters".into(), parameters.clone());
+    }
+    if let Some(account) = route.get("account").and_then(Value::as_str).map(js_trim).filter(|account| !account.is_empty()) {
+        out.insert("account".into(), Value::String(account.to_owned()));
+    }
+    out
+}
+
+/// A catalog route's create-call fields: [`primary_route_fields`] of its primary (the first entry of
+/// a list) when it names a provider and a model, else nothing.
+pub fn catalog_route_params(route: &Value) -> Obj {
+    let leaf = route.as_array().and_then(|list| list.first()).unwrap_or(route);
+    let named = |key: &str| leaf.get(key).and_then(Value::as_str).is_some_and(|text| !text.is_empty());
+    match leaf.as_object() {
+        Some(leaf) if named("provider") && named("model") => primary_route_fields(leaf),
+        _ => Obj::new(),
+    }
 }
 
 fn normalize_workflow_route_with(route: &Value, fallback: &Value, strict: bool, infer_auto_from_effort: bool) -> Result<Option<Value>, String> {
@@ -554,9 +591,17 @@ fn normalize_workflow_route_with(route: &Value, fallback: &Value, strict: bool, 
             None
         }
     };
-    let result = normalize_route_chain(route, &leaf, fallback, strict);
+    let mut result = normalize_route_chain(route, &leaf, fallback, strict);
     if let Some(e) = failure.into_inner() {
         return Err(e);
+    }
+    // An account pin is the primary's alone: a fallback runs on its provider's own account policy.
+    if let Ok(Some(Value::Object(primary))) = &mut result
+        && let Some(Value::Array(fallbacks)) = primary.get_mut("fallbacks")
+    {
+        for entry in fallbacks.iter_mut().filter_map(Value::as_object_mut) {
+            entry.shift_remove("account");
+        }
     }
     result
 }
@@ -618,32 +663,21 @@ pub fn resolve_route_effort_state(
     let route_effort = requested.as_str().map(mixdog_js::js_trim).filter(|e| !e.is_empty());
     let wants_fast = target.get("fast") == Some(&Value::Bool(true));
     let params = target.get("modelParameters").cloned().unwrap_or(Value::Null);
-    if !model_meta_looks_resolved(meta) {
-        let effective = crate::effort::resolve_route_effort(&crate::effort::EffortResolveInput {
-            provider,
-            model,
-            route_effort,
-            provider_effort,
-            model_meta: meta,
-            rejected,
-            fast: wants_fast,
-            model_parameters: Some(&params),
-            ..crate::effort::EffortResolveInput::default()
-        });
-        return (effective.map_or(Value::Null, Value::String), wants_fast);
-    }
-    let meta_val = meta.unwrap_or(&Value::Null);
     let effective = crate::effort::resolve_route_effort(&crate::effort::EffortResolveInput {
         provider,
         model,
         route_effort,
         provider_effort,
-        model_meta: Some(meta_val),
+        model_meta: meta,
         rejected,
         fast: wants_fast,
         model_parameters: Some(&params),
         ..crate::effort::EffortResolveInput::default()
     });
+    if !model_meta_looks_resolved(meta) {
+        return (effective.map_or(Value::Null, Value::String), wants_fast);
+    }
+    let meta_val = meta.unwrap_or(&Value::Null);
     let fast_check_effort = if !wants_fast && route_effort.is_none() && matches!(provider, "cursor-oauth" | "cursor-api") {
         crate::effort::resolve_route_effort(&crate::effort::EffortResolveInput {
             provider,
@@ -784,6 +818,9 @@ pub fn upsert_workflow_preset(presets: &Value, slot: &str, route: &Value) -> Res
     if let Some(p) = route.get("modelParameters") {
         preset.insert("modelParameters".into(), p.clone());
     }
+    if let Some(account) = route_account(&route) {
+        preset.insert("account".into(), Value::String(account));
+    }
     if route.get("fallbacks").and_then(Value::as_array).is_some_and(|f| !f.is_empty()) {
         preset.insert("fallbacks".into(), route["fallbacks"].clone());
     }
@@ -795,8 +832,20 @@ pub fn upsert_workflow_preset(presets: &Value, slot: &str, route: &Value) -> Res
 
 // selection validation and the Lead route
 
-const MODEL_SELECTION_KEYS: [&str; 11] =
-    ["provider", "model", "effort", "fast", "autoEffort", "effortAuto", "modelParameters", "contextPercent", "contextTokens", "fallbacks", "onlyIfEmpty"];
+const MODEL_SELECTION_KEYS: [&str; 12] = [
+    "provider",
+    "model",
+    "effort",
+    "fast",
+    "autoEffort",
+    "effortAuto",
+    "modelParameters",
+    "contextPercent",
+    "contextTokens",
+    "fallbacks",
+    "onlyIfEmpty",
+    "account",
+];
 
 /// `requiredString(value, name, maximum)`.
 fn required_string(value: Option<&Value>, name: &str, maximum: usize) -> Result<String, String> {
@@ -850,6 +899,9 @@ pub fn required_model_selection(value: &Value) -> Result<Obj, String> {
             return Err("selection.contextPercent must be a 10-point percentage from 10 to 100.".into());
         }
     }
+    if defined("account").is_some_and(|a| !(a.is_null() || a.as_str().is_some_and(|s| utf16_len(s) <= 256))) {
+        return Err("selection.account must be an account id or null.".into());
+    }
     let mut fallbacks = None;
     if let Some(list) = defined("fallbacks") {
         let Some(list) = list.as_array().filter(|l| l.len() <= 16) else {
@@ -873,7 +925,7 @@ pub fn required_model_selection(value: &Value) -> Result<Obj, String> {
     if defined("effort").is_some() {
         out.insert("effort".into(), Value::String(required_string(selection.get("effort"), "selection.effort", 64)?));
     }
-    for key in ["fast", "autoEffort", "effortAuto", "modelParameters", "contextPercent", "contextTokens"] {
+    for key in ["fast", "autoEffort", "effortAuto", "modelParameters", "contextPercent", "contextTokens", "account"] {
         if let Some(v) = defined(key) {
             out.insert(key.into(), v.clone());
         }
@@ -988,6 +1040,9 @@ pub fn start_chain_entry(config: &Obj, requested: &Obj, stored: &Obj, is_known: 
     put(&mut selected, "modelParameters", model_parameters);
     put(&mut selected, "contextPercent", percent);
     put(&mut selected, "contextTokens", tokens);
+    if !defined("account") && same_model {
+        put(&mut selected, "account", route_account(&Value::Object(stored.clone())).map(Value::String));
+    }
     Ok(selected)
 }
 
@@ -1095,5 +1150,19 @@ mod admin_route_tests {
         let cleared = resolve_route(&config, &clear, &|_, _| true).unwrap();
         assert_eq!(cleared.get("routeFallbacks"), Some(&json!([])));
         assert_eq!(cleared.get("routeFallbackSource"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn save_model_settings_keeps_the_saved_window_unless_the_route_names_one() {
+        let saved = |route: Value| {
+            let mut config = obj(json!({ "modelSettings": { "p/m": { "contextPercent": 80 } } }));
+            save_model_settings(&mut config, &obj(route), true);
+            config["modelSettings"]["p/m"].clone()
+        };
+        let kept = saved(json!({ "provider": "p", "model": "m", "effort": "low", "contextDefaultPercent": 20 }));
+        assert_eq!((kept["contextPercent"].clone(), kept["effort"].clone()), (json!(80), json!("low")), "a route naming no window keeps it");
+        assert!(saved(json!({ "provider": "p", "model": "m", "contextPercent": 20, "contextDefaultPercent": 20 })).get("contextPercent").is_none());
+        assert!(saved(json!({ "provider": "p", "model": "m", "contextTokens": null })).get("contextPercent").is_none());
+        assert_eq!(saved(json!({ "provider": "p", "model": "m", "contextPercent": 50, "contextDefaultPercent": 20 }))["contextPercent"], json!(50));
     }
 }

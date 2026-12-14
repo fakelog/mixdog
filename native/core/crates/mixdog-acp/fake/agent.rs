@@ -87,7 +87,13 @@ struct Session {
     meta: Value,
     /// Optional cut-short `stopReason` repeated on subsequent `[mixdog-runtime]` recovery prompts (`remaining` more times).
     remaining_stop: Option<(String, usize)>,
+    /// The next `[mixdog-runtime]` recovery prompt is answered with the streamed quota notice and a `refusal`.
+    quota_on_recovery: bool,
 }
+
+/// The official server's quota notice as its stream splits it, ending on its reset sentence.
+const QUOTA_PIECES: [&str; 4] =
+    ["Usage Limit", " Reached\n\nYou have reached your current", " quota for this period. Your limit will reset in 2 days,", " 19 hours."];
 
 #[derive(Default)]
 struct Agent {
@@ -235,6 +241,23 @@ impl Agent {
         self.sessions.get(&self.current).expect("the session being handled")
     }
 
+    fn emit_segment_calls(&self) {
+        if setting("FAKE_AGENT_SEGMENT_CALLS").is_none() {
+            return;
+        }
+        self.update(json!({ "sessionUpdate": "plan", "entries": [{ "content": "Step", "status": "in_progress" }] }));
+        self.update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "native-1",
+            "name": "read_file",
+            "title": "Native read",
+            "kind": "read",
+            "status": "completed",
+            "rawInput": { "path": "a.txt" },
+            "content": [{ "type": "content", "content": { "type": "text", "text": "native-ok" } }],
+        }));
+    }
+
     /// A request of the agent's about the current session, sent with a number of its own.
     fn request(&mut self, method: &str, mut params: Value, what: Asked, named: bool) -> u64 {
         self.next_request += 1;
@@ -323,6 +346,35 @@ impl Agent {
             answer(&id, json!({ "stopReason": "end_turn", "usage": { "inputTokens": 50, "outputTokens": 12 } }));
             return;
         }
+        // The official server's quota stop at the turn's start, its notice streamed in pieces and followed by a blank
+        // thought, closed with no usage.
+        if text.contains("FAKE_IMG_QUOTA_SPLIT") {
+            for piece in QUOTA_PIECES {
+                self.say(piece);
+            }
+            self.update(json!({ "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": " " } }));
+            answer(&id, json!({ "stopReason": "end_turn" }));
+            return;
+        }
+        // A reply quoting the notice at its end, its usage streamed as an update and the prompt closed with no usage of
+        // its own.
+        if text.contains("FAKE_IMG_QUOTA_QUOTED") {
+            self.say("When the quota runs out the agent shows:\n\n");
+            for piece in QUOTA_PIECES {
+                self.say(piece);
+            }
+            self.update(json!({ "sessionUpdate": "usage_update", "used": 500, "size": 10000 }));
+            answer(&id, json!({ "stopReason": "end_turn" }));
+            return;
+        }
+        // The notice held when the server cancels the prompt on its own, with no usage.
+        if text.contains("FAKE_IMG_QUOTA_CANCELLED") {
+            for piece in QUOTA_PIECES {
+                self.say(piece);
+            }
+            answer(&id, json!({ "stopReason": "cancelled" }));
+            return;
+        }
 
         // Extract any staged reference paths listed by AgentImageGen.
         let mut ref_paths: Vec<String> = Vec::new();
@@ -406,11 +458,11 @@ impl Agent {
         }
         self.session().prompted = true;
         // The official server's own `/usage` command: the account's quota as text, with no turn (`FAKE_AGENT_USAGE_TEXT`:
-        // what it says instead).
+        // what it says instead). It says nothing of the Gemini models its turns run, so a quota notice of a turn stands.
         if official() && text == "/usage" {
             log("usage prompt");
             let said = setting("FAKE_AGENT_USAGE_TEXT").unwrap_or_else(|| {
-                "### Session Usage\n- **Session total:** data not available yet\n\n### Quota Limits\n- **Gemini Models**\n  *(Models within this group: Gemini A)*\n  - **Weekly Limit Remaining:** 100% remaining (resets Dec 08, 2026, 15:10 UTC)\n  - **Five Hour Limit Remaining:** 100% remaining (resets Dec 02, 2026, 01:58 UTC)\n- **Claude and GPT models**\n  *(Models within this group: Claude Opus 5.5)*\n  - **Weekly Limit Remaining:** 65% remaining (resets Dec 03, 2026, 09:34 UTC)\n  - **Five Hour Limit Remaining:** 100% remaining".to_owned()
+                "### Session Usage\n- **Session total:** data not available yet\n\n### Quota Limits\n- **Claude and GPT models**\n  *(Models within this group: Claude Opus 5.5)*\n  - **Weekly Limit Remaining:** 65% remaining (resets Dec 03, 2026, 09:34 UTC)\n  - **Five Hour Limit Remaining:** 100% remaining".to_owned()
             });
             // In two chunks, as a server streams its answer.
             let (head, tail) = said.split_at(said.len() / 2);
@@ -432,6 +484,36 @@ impl Agent {
                 "rawInput": { "query": query },
                 "content": [{ "type": "content", "content": { "type": "text", "text": url } }],
             }));
+            // `quotanoticesplit`: the quota stop mid-turn, its notice streamed in pieces after the search, followed by
+            // the search's late update and a blank chunk, closed as a `refusal` with the turn's usage.
+            if query == "quotanoticesplit" {
+                for piece in QUOTA_PIECES {
+                    self.say(piece);
+                }
+                self.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "s1", "status": "completed" }));
+                self.say("\n");
+                answer(&id, json!({ "stopReason": "refusal", "usage": { "inputTokens": 50, "outputTokens": 12 } }));
+                return;
+            }
+            // `quotanoticequoted`: an answer ending on the quoted notice, its usage streamed as an update, closed with no
+            // usage of its own.
+            if query == "quotanoticequoted" {
+                self.say(&format!("[Result]({url}) answers {query}, quoting:\n"));
+                for piece in QUOTA_PIECES {
+                    self.say(piece);
+                }
+                self.update(json!({ "sessionUpdate": "usage_update", "used": 500, "size": 10000 }));
+                answer(&id, json!({ "stopReason": "end_turn" }));
+                return;
+            }
+            // `quotanoticecancelled`: the notice held when the server cancels the prompt on its own, with no usage.
+            if query == "quotanoticecancelled" {
+                for piece in QUOTA_PIECES {
+                    self.say(piece);
+                }
+                answer(&id, json!({ "stopReason": "cancelled" }));
+                return;
+            }
             self.say(&format!("[Result]({url}) answers {query}"));
             self.end(&id);
             return;
@@ -595,6 +677,12 @@ impl Agent {
                 let count: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
                 let reason = parts.next().unwrap_or("max_tokens").to_owned();
                 self.session().remaining_stop = Some((reason.clone(), count.saturating_sub(1)));
+                self.emit_segment_calls();
+                if setting("FAKE_AGENT_SEGMENT_CALLS").is_some()
+                    && let Some(tool) = setting("FAKE_AGENT_CONTINUE_TOOL")
+                {
+                    let _ = self.call_tool("s1", &tool, json!({}));
+                }
                 self.say("part1");
                 answer(&id, json!({ "stopReason": reason }));
             }
@@ -712,6 +800,7 @@ impl Agent {
                 let high_used: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(264_000);
                 let low_used: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(28_000);
                 let size: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1_048_576);
+                self.emit_segment_calls();
                 let server = self.held().servers[0].clone();
                 let ready = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ready listener");
                 let port = ready.local_addr().expect("ready addr").port();
@@ -815,6 +904,7 @@ impl Agent {
                 let size: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1_048_576);
                 let tool = parts.next().unwrap_or("slow").to_owned();
                 let repeat_bytes: Option<usize> = parts.next().and_then(|s| s.parse().ok());
+                self.emit_segment_calls();
                 let server = self.held().servers[0].clone();
                 let ready = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ready listener");
                 let port = ready.local_addr().expect("ready addr").port();
@@ -1232,6 +1322,13 @@ impl Agent {
             // Mid-turn continuation prompt sent by Mixdog on a fresh session after rollover (or after a failed compaction),
             // or a cut-short recovery prompt (`max_tokens` / `refusal`).
             "[mixdog-runtime]" | "<system-reminder>" if word == "[mixdog-runtime]" || text.contains("<active-turn-continuation>") => {
+                if word == "[mixdog-runtime]" && std::mem::take(&mut self.session().quota_on_recovery) {
+                    for piece in QUOTA_PIECES {
+                        self.say(piece);
+                    }
+                    answer(&id, json!({ "stopReason": "refusal" }));
+                    return;
+                }
                 if word == "[mixdog-runtime]"
                     && let Some((reason, remaining)) = self.session().remaining_stop.clone()
                 {
@@ -1242,6 +1339,12 @@ impl Agent {
                         answer(&id, json!({ "stopReason": reason }));
                     } else {
                         self.session().remaining_stop = None;
+                        self.emit_segment_calls();
+                        if setting("FAKE_AGENT_SEGMENT_CALLS").is_some()
+                            && let Some(tool) = setting("FAKE_AGENT_CONTINUE_TOOL")
+                        {
+                            let _ = self.call_tool("c1", &tool, json!({}));
+                        }
                         self.say("recovered");
                         self.end(&id);
                     }
@@ -1281,6 +1384,7 @@ impl Agent {
                         "error": { "code": -32603, "message": "Prompt is too long: maximum context length exceeded" }
                     }));
                 } else {
+                    self.emit_segment_calls();
                     if let Some(tool) = setting("FAKE_AGENT_CONTINUE_TOOL") {
                         let _ = self.call_tool("c1", &tool, json!({}));
                     }
@@ -1327,6 +1431,97 @@ impl Agent {
             "warnlast" => {
                 self.say("Done.");
                 self.say("\n⚠ Warning: the tests were skipped.\n");
+                self.end(&id);
+            }
+            // A reply that ends on a warning in the form of its own notice of a failure, answered with `"usage": null`.
+            "warnlastnull" => {
+                self.say("Done.");
+                self.say("\n⚠ Warning: the tests were skipped.\n");
+                answer(&id, json!({ "stopReason": "end_turn", "usage": null }));
+            }
+            // Official server's CCPA quota-exhausted notice at turn start: one plain text chunk and `end_turn` with no usage.
+            "quotanotice" => {
+                let text = if rest.is_empty() {
+                    "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 8 hours."
+                } else {
+                    rest
+                };
+                self.say(text);
+                answer(&id, json!({ "stopReason": "end_turn" }));
+            }
+            // Official server's CCPA quota-exhausted notice followed by trailing whitespace-only message and thought chunks.
+            "quotanoticews" => {
+                self.say("Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 8 hours.");
+                self.say(" \n");
+                self.update(json!({ "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "\n\t " } }));
+                answer(&id, json!({ "stopReason": "end_turn" }));
+            }
+            // Official server's CCPA quota-exhausted notice mid-turn: earlier output + usage already accrued in the turn, the
+            // prompt closed as the server closes a quota stop mid-turn, as a `refusal`.
+            "quotanoticemid" => {
+                self.say("Working on it.");
+                self.say("Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 8 hours.");
+                answer(&id, json!({ "stopReason": "refusal", "usage": { "inputTokens": 50, "outputTokens": 12 } }));
+            }
+            // A normal answer that quotes the quota notice at its end, streamed in the server's pieces or as one chunk.
+            "quotanoticequoted" | "quotanoticequotedwhole" => {
+                self.say("When the quota runs out the agent shows:\n\n");
+                if word == "quotanoticequoted" {
+                    for piece in QUOTA_PIECES {
+                        self.say(piece);
+                    }
+                } else {
+                    self.say(&QUOTA_PIECES.concat());
+                }
+                answer(&id, json!({ "stopReason": "end_turn", "usage": { "inputTokens": 50, "outputTokens": 12 } }));
+            }
+            // A normal answer that quotes the quota notice at its end, its usage streamed as an update and the prompt
+            // closed with no usage of its own.
+            "quotanoticequotedstreamed" => {
+                self.say("When the quota runs out the agent shows:\n\n");
+                for piece in QUOTA_PIECES {
+                    self.say(piece);
+                }
+                self.update(json!({ "sessionUpdate": "usage_update", "used": 500, "size": 10000 }));
+                answer(&id, json!({ "stopReason": "end_turn" }));
+            }
+            // A quota stop mid-turn while a call of the agent's own is still running: the call never reports its end.
+            "quotanoticeopen" => {
+                self.update(json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Run migration", "kind": "execute", "status": "in_progress", "rawInput": { "command": "migrate" } }));
+                for piece in QUOTA_PIECES {
+                    self.say(piece);
+                }
+                answer(&id, json!({ "stopReason": "refusal", "usage": { "inputTokens": 50, "outputTokens": 12 } }));
+            }
+            // A chunk that may open the quota notice, then the agent cancels its prompt itself.
+            "heldagentcancel" => {
+                self.say("Working.");
+                self.say("Usage Limit");
+                answer(&id, json!({ "stopReason": "cancelled" }));
+            }
+            // The quota notice mid-turn as the server streams it: after a call of its own, in pieces, followed by the late
+            // update of that call and a blank chunk, closed as a `refusal` with the turn's usage.
+            "quotanoticesplit" => {
+                self.update(json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Run check", "kind": "execute", "status": "in_progress", "rawInput": { "command": "check" } }));
+                self.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed", "content": [{ "type": "content", "content": { "type": "text", "text": "checked" } }] }));
+                self.say("Working on it.");
+                for piece in QUOTA_PIECES {
+                    self.say(piece);
+                }
+                self.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed" }));
+                self.say("\n");
+                answer(&id, json!({ "stopReason": "refusal", "usage": { "inputTokens": 50, "outputTokens": 12 } }));
+            }
+            // A refusal with no notice, whose recovery prompt is then answered with the streamed quota notice.
+            "refusalthenquota" => {
+                self.session().quota_on_recovery = true;
+                self.say("partial");
+                answer(&id, json!({ "stopReason": "refusal" }));
+            }
+            // A chunk in the form of the official quota notice followed by more reply text.
+            "quotanoticefirst" => {
+                self.say("Usage Limit Reached\n\nYou have reached your current quota for this period.");
+                self.say("\nActually continuing.");
                 self.end(&id);
             }
             // A prompt of a session it no longer holds, answered as `agy` answers one.
@@ -1666,6 +1861,7 @@ impl Agent {
                 return;
             }
             Asked::MidCompactRound1 { used, size, tool1, tool2 } => {
+                self.emit_segment_calls();
                 let (said1, _) = self.call_tool("m1", &tool1, json!({}));
                 self.say(&format!("round1={said1}"));
                 self.update(json!({ "sessionUpdate": "usage_update", "used": used, "size": size }));

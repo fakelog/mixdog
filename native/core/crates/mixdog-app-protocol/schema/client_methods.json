@@ -7589,7 +7589,7 @@
       "type": "object"
     },
     "LocalGitUnavailableCode": {
-      "description": "Machine-readable reason why the local `git` tool is unavailable.",
+      "description": "Machine-readable reason why local Git features are unavailable.",
       "oneOf": [
         {
           "description": "No `git` executable was found on PATH.",
@@ -10114,6 +10114,13 @@
     "ModelSelection": {
       "description": "Today's `DesktopModelSelection`.",
       "properties": {
+        "account": {
+          "description": "The account the route's primary model is pinned to; `null` clears the pin, absent keeps it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "autoEffort": {
           "type": [
             "boolean",
@@ -12583,6 +12590,15 @@
             "mimeType": {
               "type": "string"
             },
+            "pasteId": {
+              "description": "The id of the `pastedImages` entry this image is: what ties the entry's name and place to it, whatever order either is in. Anything but a positive integer names no entry and is left out.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "sizeBytes": {
               "type": [
                 "number",
@@ -13324,12 +13340,14 @@
             }
           ]
         },
+        "quotaHold": true,
         "quotaLimit": {
           "type": [
             "string",
             "null"
           ]
         },
+        "quotaLimitScope": true,
         "quotaScope": {
           "anyOf": [
             {
@@ -14155,6 +14173,13 @@
     "ProxyOptions": {
       "description": "`RequestOptions` field for field. The connection scope and the model's output ceiling are the PC's to derive, so they are not carried.",
       "properties": {
+        "accountPin": {
+          "description": "The account of this PC's roster the session's route is pinned to; a peer that predates it sends none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "effort": {
           "type": [
             "string",
@@ -14884,6 +14909,12 @@
     "ProxyTraits": {
       "description": "The adapter traits of a PC provider its stand-in needs.",
       "properties": {
+        "accountPins": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "consumesReadWindows": {
           "type": [
             "boolean",
@@ -20959,6 +20990,12 @@
     },
     "ThreadRoute": {
       "properties": {
+        "accountPin": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "autoClear": true,
         "autoEffort": {
           "type": [
@@ -21134,6 +21171,9 @@
             "string",
             "null"
           ]
+        },
+        "turnLoop": {
+          "description": "The session's open turn loop, absent while none is open: `{ startedAt, turnId, running, queued, shells, reports }`, its start (epoch ms) and first turn, and what holds it by kind (agents at work, agents waiting to start or for execution capacity, shell jobs, reports on their way or queued continuations), for a label only."
         },
         "waitingOnProviderSince": {
           "description": "Provider keepalives seen while no content arrives (SPEC §4.9), epoch ms.",
@@ -25621,6 +25661,32 @@
       ],
       "type": "object"
     },
+    "VoiceSetVoiceVocabularyParams": {
+      "description": "Params of `voice/setVoiceVocabulary`.",
+      "properties": {
+        "opId": {
+          "type": "string"
+        },
+        "terms": {
+          "description": "The vocabulary field's lines, top priority first.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "opId",
+        "terms"
+      ],
+      "type": "object"
+    },
     "VoiceToggleVoiceParams": {
       "description": "Params of `voice/toggleVoice`.",
       "properties": {
@@ -29656,6 +29722,12 @@
     "voice/prepareTranscription": {
       "params": {
         "$ref": "#/definitions/VoicePrepareTranscriptionParams"
+      },
+      "result": true
+    },
+    "voice/setVoiceVocabulary": {
+      "params": {
+        "$ref": "#/definitions/VoiceSetVoiceVocabularyParams"
       },
       "result": true
     },

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use mixdog_ai::effort::normalize_effort_input;
 use mixdog_ai::service::admin_route::{
-    Obj, clean, find_preset, jnum, model_meta_looks_resolved, normalize_workflow_route, persist_adopted_model_settings, resolve_route,
+    Obj, clean, find_preset, jnum, model_meta_looks_resolved, normalize_workflow_route, persist_adopted_model_settings, persist_lead_route, resolve_route,
     resolve_route_context_state, save_model_settings, selection_auto_effort_capable, selection_fast_capable, truthy, validate_requested_model_selector,
     workflow_preset_id,
 };
@@ -14,11 +14,13 @@ use serde_json::{Value, json};
 
 use super::chain::{RouteFacts, resolve_chain_entry};
 use super::model_list::ModelListService;
+use mixdog_core_config::config::patch::{apply_config_patch, create_config_patch, guard_lead_fill, lead_route, with_seeds};
 use mixdog_core_config::config::{AdoptionGuard, Config};
 use mixdog_core_ports::ports::route::FollowOptions;
 use mixdog_core_ports::ports::route::Followed;
 use mixdog_core_ports::ports::route::Route;
 use mixdog_core_ports::ports::route::SessionRoutes;
+use mixdog_core_ports::ports::route::facade_effort;
 use mixdog_core_ports::ports::route_write::RouteWriter;
 
 /// The session half of a route change.
@@ -112,6 +114,59 @@ fn same_model(a: &Obj, b: &Obj) -> bool {
     clean(a.get("provider")) == clean(b.get("provider")) && clean(a.get("model")) == clean(b.get("model"))
 }
 
+const CONTEXT_KEYS: [&str; 2] = ["contextPercent", "contextTokens"];
+
+fn names_context(route: &Obj) -> bool {
+    CONTEXT_KEYS.iter().any(|key| route.contains_key(*key))
+}
+
+/// A request that names no Context window keeps `live`'s, and a live route without one stays without one
+/// (`contextTokens: null`) rather than taking the model's saved window.
+fn keep_context(live: &Obj, requested: &mut Obj) {
+    if names_context(requested) {
+        return;
+    }
+    for key in CONTEXT_KEYS {
+        if let Some(value) = live.get(key) {
+            requested.insert(key.into(), value.clone());
+        }
+    }
+    if !names_context(requested) {
+        requested.insert("contextTokens".into(), Value::Null);
+    }
+}
+
+/// The route whose model settings a write saves: one that did not name a Context window leaves the saved one.
+fn settings_route(route: &Obj, names_window: bool) -> Obj {
+    let mut route = route.clone();
+    if !names_window {
+        for key in CONTEXT_KEYS {
+            route.shift_remove(key);
+        }
+    }
+    route
+}
+
+/// What a saved route choice does to the Lead route.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LeadWrite {
+    Keep,
+    Replace,
+    /// The choice becomes the Lead only while the config, at its save, holds none.
+    SeedIfNone,
+}
+
+impl LeadWrite {
+    fn of(options: &SetRouteOptions) -> Self {
+        if options.keep_main_model == Some(false) { Self::Replace } else { Self::Keep }
+    }
+}
+
+fn same_pick(a: &Obj, b: &Obj) -> bool {
+    let fast = |route: &Obj| route.get("fast") == Some(&Value::Bool(true));
+    same_model(a, b) && fast(a) == fast(b) && facade_effort(a) == facade_effort(b)
+}
+
 pub struct RouteService {
     pub config: Config,
     pub facts: Arc<dyn RouteFacts>,
@@ -155,6 +210,24 @@ impl RouteService {
         resolve_route(config, request, &|p, c| self.facts.is_known(p, c))
     }
 
+    /// `resolveRouteEffort` of a route on `provider`/`model`, with the provider's configured effort and the efforts the
+    /// endpoint refused.
+    fn resolved_effort(&self, provider: &str, model: &str, route_effort: Option<&str>, model_meta: &Value, fast: bool, params: &Value) -> Option<String> {
+        let provider_effort = self.facts.provider_effort(provider);
+        let rejected = self.facts.effort_rejection(provider, model);
+        mixdog_ai::effort::resolve_route_effort(&mixdog_ai::effort::EffortResolveInput {
+            provider,
+            model,
+            route_effort,
+            provider_effort: provider_effort.as_deref(),
+            model_meta: Some(model_meta),
+            rejected: rejected.as_ref(),
+            fast,
+            model_parameters: Some(params),
+            ..mixdog_ai::effort::EffortResolveInput::default()
+        })
+    }
+
     /// A lease holds while the session generation it was opened under stands (an unaddressed
     /// selection holds none).
     fn lease_holds(&self, thread: &ThreadId, lease: Option<u64>) -> bool {
@@ -174,6 +247,14 @@ impl RouteService {
         if !truthy(requested.get("provider")) && truthy(requested.get("model")) && find_preset(config, requested.get("model")).is_none() {
             requested.insert("provider".into(), live.get("provider").cloned().unwrap_or(Value::Null));
         }
+        // An account pin names one provider's account: a selection that stays on that provider and says nothing of
+        // the pin keeps it.
+        if !requested.contains_key("account") && truthy(live.get("account")) && clean(requested.get("provider")) == clean(live.get("provider")) {
+            requested.insert("account".into(), live["account"].clone());
+        }
+        if truthy(requested.get("model")) && same_model(&requested, live) {
+            keep_context(live, &mut requested);
+        }
         Ok(requested)
     }
 
@@ -181,7 +262,8 @@ impl RouteService {
     async fn resolve_selected_route(&self, thread: &ThreadId, next: &Obj) -> Result<(Obj, bool, Value), String> {
         let config = self.config.agent();
         let provider_explicit = !clean(next.get("provider")).is_empty();
-        let selected = self.resolve(&config, &self.complete_request(&config, &self.writer.route(thread), next)?)?;
+        let requested = self.complete_request(&config, &self.writer.route(thread), next)?;
+        let selected = self.resolve(&config, &requested)?;
         let provider = clean(selected.get("provider"));
         let model = clean(selected.get("model"));
         self.facts.ensure_ready(&config, &provider).await?;
@@ -191,20 +273,10 @@ impl RouteService {
         }
         let fast_capable = selection_fast_capable(Some(&meta), || {
             let params = selected.get("modelParameters").cloned().unwrap_or(Value::Null);
-            let provider_effort = self.facts.provider_effort(&provider);
-            let rejected = self.facts.effort_rejection(&provider, &model);
             let effort_meta = self.facts.effort_meta(&provider, &model);
-            let effort = mixdog_ai::effort::resolve_route_effort(&mixdog_ai::effort::EffortResolveInput {
-                provider: &provider,
-                model: &model,
-                route_effort: selected.get("effort").and_then(Value::as_str),
-                provider_effort: provider_effort.as_deref(),
-                model_meta: Some(effort_meta.as_ref().unwrap_or(&meta)),
-                rejected: rejected.as_ref(),
-                fast: selected.get("fast") == Some(&Value::Bool(true)),
-                model_parameters: Some(&params),
-                ..mixdog_ai::effort::EffortResolveInput::default()
-            });
+            let fast = selected.get("fast") == Some(&Value::Bool(true));
+            let effort =
+                self.resolved_effort(&provider, &model, selected.get("effort").and_then(Value::as_str), effort_meta.as_ref().unwrap_or(&meta), fast, &params);
             self.facts.fast_capable(&provider, &meta, effort.as_deref(), &params)
         });
         let auto_capable = selection_auto_effort_capable(|| {
@@ -239,6 +311,10 @@ impl RouteService {
         if let Some(tokens) = tokens.filter(|t| truthy(Some(t))) {
             fields.insert("contextTokens".into(), tokens);
         } else if explicit_clear_tokens && !at_default && !fields.contains_key("contextPercent") {
+            fields.insert("contextTokens".into(), Value::Null);
+        }
+        // A request that names a window resolving to none holds none, not the saved one, when it is resolved again.
+        if names_context(&requested) && !names_context(&fields) {
             fields.insert("contextTokens".into(), Value::Null);
         }
         Ok((fields, fast_capable, meta))
@@ -303,10 +379,64 @@ impl RouteService {
         Ok(true)
     }
 
+    /// Saves a route choice: the model's own settings and, as `lead_write` says, the Lead route. What is written is
+    /// decided against the Lead the file holds under the write's lock. The model's saved settings come before the
+    /// Lead preset's values when the Lead resolves, so a choice that keeps the Lead leaves those of the model the
+    /// Lead runs on as they are. Answers the config as this runtime adopts the write and the Lead route written.
+    async fn save_route_choice(
+        &self,
+        selected: &Obj,
+        persisted: &Obj,
+        fast_capable: bool,
+        lead_write: LeadWrite,
+        conditional_lead: bool,
+    ) -> Result<(Obj, Option<Value>), String> {
+        let before = self.config.agent();
+        let mut with_lead = before.clone();
+        let lead = if lead_write == LeadWrite::Keep { None } else { persist_lead_route(&mut with_lead, &Value::Object(persisted.clone()))? };
+        let mut lead_changes = create_config_patch(&before, &with_lead);
+        if conditional_lead {
+            lead_changes = guard_lead_fill(lead_changes);
+        }
+        let decided = Arc::new(std::sync::Mutex::new((false, false)));
+        let (slot, seeds, picked) = (decided.clone(), before.clone(), selected.clone());
+        self.config
+            .update_agent(move |agent| {
+                let stored = lead_route(agent).and_then(|lead| lead.as_object().cloned()).filter(|lead| !clean(lead.get("model")).is_empty());
+                let writes_lead = match lead_write {
+                    LeadWrite::Keep => false,
+                    LeadWrite::Replace => true,
+                    LeadWrite::SeedIfNone => stored.is_none(),
+                };
+                let saves_settings = writes_lead || !stored.as_ref().is_some_and(|lead| same_model(lead, &picked));
+                let mut changes = Vec::new();
+                if saves_settings {
+                    // Against the settings the file holds now: one another writer saved meanwhile must not outlive the pick.
+                    let mut with_settings = agent.clone();
+                    save_model_settings(&mut with_settings, &picked, fast_capable);
+                    changes.extend(create_config_patch(agent, &with_settings));
+                }
+                if writes_lead {
+                    changes.extend(lead_changes);
+                }
+                *agent = apply_config_patch(agent, &with_seeds(&seeds, changes));
+                *slot.lock().unwrap() = (writes_lead, saves_settings);
+                Ok(())
+            })
+            .await
+            .map_err(text)?;
+        let (writes_lead, saves_settings) = *decided.lock().unwrap();
+        let mut after = if writes_lead { with_lead } else { before };
+        if saves_settings {
+            save_model_settings(&mut after, selected, fast_capable);
+        }
+        Ok((after, lead.filter(|_| writes_lead)))
+    }
+
     /// `adoptRoute`: validate, persist and adopt the requested route as the live route. `false`
     /// when the selection no longer owns the route (its lease moved, or a conditional fill found
     /// a model already there).
-    async fn adopt_route(&self, thread: &ThreadId, next: &Obj, options: &SetRouteOptions, lease: Option<u64>) -> Result<bool, String> {
+    async fn adopt_route(&self, thread: &ThreadId, next: &Obj, options: &SetRouteOptions, lead_write: LeadWrite, lease: Option<u64>) -> Result<bool, String> {
         let (selected, fast_capable, meta) = self.resolve_selected_route(thread, next).await?;
         // An explicit composer pick is a write, not a suggested default to silently clamp.
         if options.follow.apply_to_current_session && next.get("fast") == Some(&Value::Bool(true)) {
@@ -324,7 +454,7 @@ impl RouteService {
         // own pick never touches it.
         let mut persisted = selected.clone();
         let session_only = options.session_only;
-        if options.keep_main_model == Some(false) && !session_only {
+        if lead_write == LeadWrite::Replace && !session_only {
             persisted.insert("fallbacks".into(), Value::Array(self.lead_fallback_chain(next, &selected).await?));
         }
         if !self.lease_holds(thread, lease) {
@@ -350,14 +480,10 @@ impl RouteService {
             // The shared modelSettings bucket and the main model are never written.
             self.resolve(&self.config.agent(), &selected)?
         } else {
-            let before = self.config.agent();
-            let mut after = before.clone();
-            save_model_settings(&mut after, &selected, fast_capable);
-            let live = self.writer.route(thread);
-            let lead =
-                persist_adopted_model_settings(&mut after, &live, &persisted, Some(options.keep_main_model != Some(false)), &|p, c| self.facts.is_known(p, c))?;
-            self.config.save_agent_config(&before, &after, options.only_if_empty && lead.is_some()).await.map_err(text)?;
-            filled = lead.as_ref().and_then(Value::as_object).cloned();
+            let saved = settings_route(&selected, names_context(next));
+            let (after, lead) = self.save_route_choice(&saved, &persisted, fast_capable, lead_write, options.only_if_empty).await?;
+            // A seed is never traded for a Lead stored after it: the task runs its own pick.
+            filled = lead.as_ref().and_then(Value::as_object).filter(|_| lead_write != LeadWrite::SeedIfNone).cloned();
             // Resolved against the config as adopted: a fill the file skipped is confirmed below.
             let request = if lead.is_some() { json!({ "model": workflow_preset_id("lead") }) } else { Value::Object(selected.clone()) };
             self.resolve(&after, request.as_object().expect("a request is an object"))?
@@ -395,7 +521,7 @@ impl RouteService {
         // under; once that has moved, every route or session effect is skipped.
         let addressed = options.follow.apply_to_current_session || options.follow.switch_established || options.follow.defer_until_next_turn;
         let lease = addressed.then(|| self.session.open_lease(thread, options.follow.lease));
-        if !self.adopt_route(thread, next, options, lease).await? {
+        if !self.adopt_route(thread, next, options, LeadWrite::of(options), lease).await? {
             return Ok(live());
         }
         let follow = FollowOptions { lease, ..options.follow.clone() };
@@ -410,12 +536,13 @@ impl RouteService {
         })
     }
 
-    /// A new task's draft route (`configureDraft`'s `setRoute(pick, { applyToCurrentSession: true,
-    /// keepMainModel: false })`): an explicit main-model choice, adopted as the live route of the
-    /// thread-to-be before its record is composed. Fast mode the route cannot hold is refused.
+    /// A new task's draft route, adopted as the live route of the thread-to-be before its record is
+    /// composed. The pick is the task's own, as a pick in an established session is: the Lead route
+    /// stays, and its fallback chain follows the task only while the task runs on the Lead's model.
+    /// While the config holds no Lead route the pick becomes it, so a first install is not left
+    /// without one. Fast mode the route cannot hold is refused.
     pub async fn adopt_draft(&self, thread: &ThreadId, draft: &Obj) -> Result<(), String> {
-        let options = SetRouteOptions { keep_main_model: Some(false), ..SetRouteOptions::default() };
-        self.adopt_route(thread, draft, &options, None).await?;
+        self.adopt_route(thread, draft, &SetRouteOptions::default(), LeadWrite::SeedIfNone, None).await?;
         if draft.get("fast") == Some(&Value::Bool(true)) && self.writer.route(thread).get("fast") != Some(&Value::Bool(true)) {
             let named = |key: &str| draft.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
             return Err(format!("fast mode is not available for {}/{}", named("provider"), named("model")));
@@ -487,7 +614,7 @@ impl RouteService {
             return Err(format!("session {session_id} is not the active session"));
         }
         let lease = Some(self.session.open_lease(thread, None));
-        if !self.adopt_route(thread, next, &SetRouteOptions::default(), lease).await? || !self.lease_holds(thread, lease) {
+        if !self.adopt_route(thread, next, &SetRouteOptions::default(), LeadWrite::Keep, lease).await? || !self.lease_holds(thread, lease) {
             return Ok(Value::Bool(true));
         }
         Ok(match self.session.switch_now(thread).await.map_err(port)? {
@@ -503,7 +630,7 @@ impl RouteService {
         if !session_only {
             let before = self.config.agent();
             let mut after = before.clone();
-            save_model_settings(&mut after, &live, fast_capable);
+            save_model_settings(&mut after, &settings_route(&live, false), fast_capable);
             let lead = persist_adopted_model_settings(&mut after, &live, &live, None, &|p, c| self.facts.is_known(p, c))?;
             self.config.save_agent_config(&before, &after, false).await.map_err(text)?;
             if lead.is_some() {
@@ -522,6 +649,15 @@ impl RouteService {
             Some(pick) => self.resolve(&self.config.agent(), &pick),
             None => Ok(live),
         }
+    }
+
+    /// What a pick addressed to the thread is compared with: the route its session is on or holds for its next turn when
+    /// the live route is another in any field a pick sets (a quota hop moves the session, not the live route, and an
+    /// unloaded thread reads the config's route as live), else the live one.
+    pub(super) async fn selected_route(&self, thread: &ThreadId) -> Result<Route, PortError> {
+        let pick = self.session.tuning_pick(thread).await?;
+        let live = self.writer.route(thread);
+        Ok(pick.filter(|pick| !same_pick(pick, &live)).unwrap_or(live))
     }
 
     /// `setFast(value)`: whether Fast is on afterwards.
@@ -544,25 +680,13 @@ impl RouteService {
             parameters = Value::Object(other);
         }
         let current_params = route.get("modelParameters").cloned().unwrap_or(Value::Null);
-        let route_effort = route.get("effort").and_then(Value::as_str);
-        let provider_effort = self.facts.provider_effort(&provider);
-        let rejected = self.facts.effort_rejection(&provider, &model);
-        let effort = mixdog_ai::effort::resolve_route_effort(&mixdog_ai::effort::EffortResolveInput {
-            provider: &provider,
-            model: &model,
-            route_effort,
-            provider_effort: provider_effort.as_deref(),
-            model_meta: Some(&meta),
-            rejected: rejected.as_ref(),
-            fast: enabled,
-            model_parameters: Some(&current_params),
-            ..mixdog_ai::effort::EffortResolveInput::default()
-        });
+        let effort = self.resolved_effort(&provider, &model, route.get("effort").and_then(Value::as_str), &meta, enabled, &current_params);
         let fast_capable = selection_fast_capable(Some(&meta), || self.facts.fast_capable(&provider, &meta, effort.as_deref(), &current_params));
         if enabled && !fast_capable {
             return Err(format!("fast mode is not available for {provider}/{model}"));
         }
-        let mut request = route;
+        let mut request = route.clone();
+        keep_context(&route, &mut request);
         request.insert("fast".into(), Value::Bool(fast_capable && enabled));
         request.insert("modelParameters".into(), parameters);
         let resolved = self.resolve(&self.config.agent(), &request)?;
@@ -596,19 +720,8 @@ impl RouteService {
         self.writer.set_route_state(thread, route);
         let route = self.writer.route(thread);
         let fast_capable = selection_fast_capable(Some(&meta), || {
-            let provider_effort = self.facts.provider_effort(&provider);
-            let rejected = self.facts.effort_rejection(&provider, &model);
-            let effort = mixdog_ai::effort::resolve_route_effort(&mixdog_ai::effort::EffortResolveInput {
-                provider: &provider,
-                model: &model,
-                route_effort: normalized.as_deref(),
-                provider_effort: provider_effort.as_deref(),
-                model_meta: Some(&meta),
-                rejected: rejected.as_ref(),
-                fast: route.get("fast") == Some(&Value::Bool(true)),
-                model_parameters: Some(&params),
-                ..mixdog_ai::effort::EffortResolveInput::default()
-            });
+            let fast = route.get("fast") == Some(&Value::Bool(true));
+            let effort = self.resolved_effort(&provider, &model, normalized.as_deref(), &meta, fast, &params);
             self.facts.fast_capable(&provider, &meta, effort.as_deref(), &params)
         });
         self.commit_route_tuning(thread, fast_capable, meta, session_only).await?;

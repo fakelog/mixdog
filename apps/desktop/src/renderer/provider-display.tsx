@@ -5,6 +5,7 @@ import type { DesktopModelOption } from '../shared/contract';
 import { formatAutoEffortLabel, useAutoEffortShown } from './auto-effort-store';
 import { t } from './i18n';
 import { agentModelName, agentNameInDisplay } from './model-catalog-cache';
+import { isPersistentEffort, PersistentLabel } from './persistent-effort';
 // @ts-expect-error Shared runtime ESM intentionally has no separate declaration file.
 import { canonicalModelDisplay } from '../../../../packages/protocol-client/src/rows/model-display.mjs';
 
@@ -73,10 +74,7 @@ const PROVIDER_RANKS: Readonly<Record<string, number>> = {
 export function providerDisplayName(provider: string | null | undefined) {
   const id = String(provider || '').trim();
   if (!id) return t('Unknown provider');
-  const normalized = id.toLowerCase();
-  const known = PROVIDER_LABELS[normalized];
-  if (known) return known;
-  return id;
+  return PROVIDER_LABELS[id.toLowerCase()] || id;
 }
 
 export function providerDisplayRank(provider: string | null | undefined) {
@@ -407,7 +405,11 @@ export function ModelRouteLabel({
       {parts.effort && (
         <>
           {(parts.model || blue) && ' '}
-          <span className="model-route-label-effort">{parts.effort}</span>
+          {!autoShown && isPersistentEffort(effort) ? (
+            <PersistentLabel label={parts.effort} />
+          ) : (
+            <span className="model-route-label-effort">{parts.effort}</span>
+          )}
         </>
       )}
       {parts.fast && (

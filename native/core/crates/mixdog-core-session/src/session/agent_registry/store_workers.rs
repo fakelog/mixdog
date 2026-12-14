@@ -425,6 +425,8 @@ struct Op {
     mark: u64,
     /// A release: answered by this write's own outcome.
     release: Option<Receipted>,
+    /// The call the write was made for, named by the load its put may make.
+    cause: Option<Arc<str>>,
 }
 
 /// The receipt side of a release's [`Op`]: the handle its outcome answers, and what its target applies it by.
@@ -525,9 +527,20 @@ impl Lanes {
     /// its put, the release queued now is put after that write, and the caller's own map, which counts it, is the
     /// better word; a mismatch either way is a superseded release, never a wrong write.
     fn holds_of(&self, session: &str, target: Target) -> Option<Option<Row>> {
-        let open = self.in_flight.get(session).is_some_and(|flight| flight.target == target)
-            || self.active.get(session).is_some_and(|queue| queue.iter().any(|op| op.target == target));
-        if open { None } else { self.holds.get(&(session.to_owned(), target)).cloned() }
+        if self.open(session, target) { None } else { self.holds.get(&(session.to_owned(), target)).cloned() }
+    }
+
+    /// Whether the last closed write of `session` to `target` was not stored, with none of the session's writes there
+    /// queued or at its put since ([`WorkerStore::refused`]).
+    fn refused(&self, session: &str, target: Target) -> bool {
+        !self.open(session, target)
+            && self.closed.get(&(session.to_owned(), target)).and_then(|closed| closed.last()).is_some_and(|(_, failure)| failure.is_some())
+    }
+
+    /// Whether a write of `session` to `target` is queued or at its put.
+    fn open(&self, session: &str, target: Target) -> bool {
+        self.in_flight.get(session).is_some_and(|flight| flight.target == target)
+            || self.active.get(session).is_some_and(|queue| queue.iter().any(|op| op.target == target))
     }
 
     /// The flight of `session` is taken with its outcome unknown: a release that was submitted leaves its write to be
@@ -757,7 +770,8 @@ impl Writers {
             lanes.retire(session, mark);
         }
         let first = !lanes.active.contains_key(session);
-        lanes.active.entry(session.to_owned()).or_default().push_back(Op { worker, target, mark, release });
+        let cause = crate::session::directory::load_cause();
+        lanes.active.entry(session.to_owned()).or_default().push_back(Op { worker, target, mark, release, cause });
         Ok(first)
     }
 
@@ -846,13 +860,13 @@ impl Writers {
     async fn run_session(self: Arc<Self>, session: String) {
         let mut retiring = Retiring { writers: &self, session: &session, retired: false };
         loop {
-            let (worker, target, order) = {
+            let (worker, target, order, cause) = {
                 let mut lanes = self.lanes();
                 match lanes.active.get_mut(&session).and_then(VecDeque::pop_front) {
-                    Some(Op { worker, target, mark, release }) => {
+                    Some(Op { worker, target, mark, release, cause }) => {
                         let (answer, order) = release.map(|release| (release.answer, release.order)).unzip();
                         lanes.in_flight.insert(session.clone(), Flight { target, mark, answer, write: None, submitted: false });
-                        (worker, target, order)
+                        (worker, target, order, cause)
                     }
                     None => {
                         lanes.active.remove(&session);
@@ -878,9 +892,11 @@ impl Writers {
             } else {
                 None
             };
-            let unsettled = if target == Target::Header { self.settle(&session).await } else { Ok(()) };
+            let unsettled =
+                crate::session::directory::caused_by(cause.clone(), async { if target == Target::Header { self.settle(&session).await } else { Ok(()) } })
+                    .await;
             let outcome = match (unsettled, &order) {
-                (Ok(()), _) => self.put(&session, target, worker, order.as_ref()).await,
+                (Ok(()), _) => crate::session::directory::caused_by(cause, self.put(&session, target, worker, order.as_ref())).await,
                 // Not submitted: what the session holds cannot be told. A release says so on its own receipt as what
                 // it is, an outcome that is not known; it is held for recovery like any other.
                 (Err(error), Some(_)) => ReleaseOutcome::Indeterminate(format!(
@@ -1074,10 +1090,27 @@ impl Writers {
     /// Takes the number of the last write accepted so far as a flush's watermark, outstanding from here, under the
     /// lock a write is accepted and closed under.
     fn flush_mark(self: &Arc<Self>) -> FlushMark {
-        let mut lanes = self.lanes();
+        self.flush_mark_under(&mut self.lanes())
+    }
+
+    /// [`Self::flush_mark`] under a lock the caller already holds.
+    fn flush_mark_under(self: &Arc<Self>, lanes: &mut Lanes) -> FlushMark {
         let watermark = self.marks.accepted();
         lanes.flush_begun(watermark);
         FlushMark { writers: self.clone(), watermark }
+    }
+
+    /// Resolves once no session has a queue.
+    async fn queues_empty(&self) {
+        loop {
+            let moved = self.moved.notified();
+            tokio::pin!(moved);
+            moved.as_mut().enable();
+            if self.lanes().active.is_empty() {
+                return;
+            }
+            moved.await;
+        }
     }
 
     /// Resolves once every write numbered up to `mark` was put or refused, then answers from those alone
@@ -1308,17 +1341,26 @@ impl WorkerStore for StoreWorkers {
         StoreWorkers::settled(self).await
     }
 
+    fn refused(&self, session: &str) -> bool {
+        // The target is read first: the kept-ids lock is never taken under the lanes'.
+        let target = self.row_target(session);
+        self.writers.lanes().refused(session, target)
+    }
+
     fn hold_signals(&self, sessions: &[String]) -> Box<dyn Send> {
         self.signals.get().map_or_else(|| Box::new(()) as Box<dyn Send>, |signals| signals.hold(sessions))
     }
 }
 
 impl StoreWorkers {
-    /// Queues one session's map in that session's order, numbered in [`Self::marks`]: where it is kept when its record
-    /// is gone, else its header.
+    /// Where a session's map is written: where it is kept when its record is gone, else its header.
+    fn row_target(&self, session: &str) -> Target {
+        if self.kept.holds(session) { Target::Kept } else { Target::Header }
+    }
+
+    /// Queues one session's map in that session's order, numbered in [`Self::marks`].
     fn queue_write(&self, session: &str, worker: Option<Row>) {
-        let target = if self.kept.holds(session) { Target::Kept } else { Target::Header };
-        self.submit(session, worker, target, None, false);
+        self.submit(session, worker, self.row_target(session), None, false);
     }
 
     /// Accepts one write into its session's queue and has the queue's task started when this write made it. A write
@@ -1364,15 +1406,7 @@ impl StoreWorkers {
     /// read of what a target holds after a write that was not applied) is recorded.
     #[cfg(test)]
     pub(crate) async fn idle(&self) {
-        loop {
-            let moved = self.writers.moved.notified();
-            tokio::pin!(moved);
-            moved.as_mut().enable();
-            if self.writers.lanes().active.is_empty() {
-                return;
-            }
-            moved.await;
-        }
+        self.writers.queues_empty().await;
     }
 
     /// How many outcomes the flushes' ledger holds.
@@ -1389,22 +1423,12 @@ impl StoreWorkers {
         let mark = {
             let mut lanes = self.writers.lanes();
             lanes.sealed = true;
-            let watermark = self.marks.accepted();
-            lanes.flush_begun(watermark);
-            FlushMark { writers: self.writers.clone(), watermark }
+            self.writers.flush_mark_under(&mut lanes)
         };
         // Every session's task is waited for, the one whose put the directory's cutoff already answered included: the
         // receipts and the flush are settled by then, but the task still holds its put, and the stores it writes to
         // are not given up under it. It ends when that put returns, which the stop of its session's actor brings.
-        loop {
-            let moved = self.writers.moved.notified();
-            tokio::pin!(moved);
-            moved.as_mut().enable();
-            if self.writers.lanes().active.is_empty() {
-                break;
-            }
-            moved.await;
-        }
+        self.writers.queues_empty().await;
         let (told, joined) = oneshot::channel();
         if self.dispatch.send(Dispatch::Joined(told)).is_ok() {
             let _ = joined.await;
@@ -1434,9 +1458,7 @@ impl super::super::directory::RowWrites for StoreWorkers {
             if lanes.headers == Headers::Open {
                 lanes.headers = Headers::Sealed;
             }
-            let watermark = self.marks.accepted();
-            lanes.flush_begun(watermark);
-            FlushMark { writers: self.writers.clone(), watermark }
+            self.writers.flush_mark_under(&mut lanes)
         };
         if let Err(error) = self.writers.flushed(&mark).await {
             tracing::warn!(%error, "[agent] a worker row was not saved before the sessions stopped");

@@ -3,6 +3,7 @@ import test from 'node:test';
 import { startRestoredSessionReads } from './boot-session-read.ts';
 import { previewSessionTranscript, requestSessionRead } from './session-read-request.ts';
 import { defaultSessionLaneStore } from './session-lane-store.ts';
+import { enforceRendererCacheBudget } from './renderer-cache-budget.ts';
 import { createPaneLeaf } from './pane-layout.ts';
 
 const PANE_LAYOUT_KEY = 'mixdog.desktop.pane-layout.v1';
@@ -33,6 +34,11 @@ function fixture(t, { layout = null, file = null, remote = false, prefetchSessio
   });
 }
 
+/** Past one 120 ms retry pause on a mocked clock, once the failed attempt has settled. */
+async function backoff(t) {
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(120);
+}
 test('boot starts exactly one read for the restored session and the pane read joins it', async (t) => {
   const calls = [];
   const pending = Promise.withResolvers();
@@ -70,6 +76,26 @@ test('core-direct boot previews a restored transcript before registration withou
   assert.equal(defaultSessionLaneStore.liveSessionIds().has('restored'), false);
 });
 
+test('a warm-up preview of a recent session is not held for a pane, while a preview a pane is about to show is', async (t) => {
+  fixture(t, {
+    previewSession: async (id) => ({
+      sessionId: id,
+      items: [{ id: `${id}-row`, kind: 'user', text: 'x'.repeat(20_000) }],
+    }),
+  });
+  assert.equal(await previewSessionTranscript('recent', { warmup: true }), true);
+  assert.equal(await previewSessionTranscript('restored'), true);
+  // A navigation that joins a warm-up still in flight holds what it lands.
+  const joinedWarmup = previewSessionTranscript('joined', { warmup: true });
+  const joined = previewSessionTranscript('joined');
+  assert.equal(await joinedWarmup, true);
+  assert.equal(await joined, true);
+  enforceRendererCacheBudget(1_000);
+  assert.equal(defaultSessionLaneStore.get('recent'), null, 'the warm-up seed makes room');
+  assert.notEqual(defaultSessionLaneStore.get('restored'), null, 'the pending seed waits for the shown set');
+  assert.notEqual(defaultSessionLaneStore.get('joined'), null, 'the joined seed waits for the shown set');
+});
+
 test('the profile-file layout restores when localStorage has none', (t) => {
   const calls = [];
   fixture(t, {
@@ -105,6 +131,7 @@ test('a remote renderer leaves the read to its view sync', (t) => {
 });
 
 test('host not ready at boot: the pane that joined the failed boot read still loads', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const calls = [];
   fixture(t, {
     layout: storedLayout({ kind: 'session', id: 'early' }),
@@ -119,11 +146,14 @@ test('host not ready at boot: the pane that joined the failed boot read still lo
   startRestoredSessionReads();
   const paneRead = requestSessionRead('early');
   assert.equal(calls.length, 1, 'the pane joined the boot read');
+  await backoff(t);
+  await backoff(t);
   assert.equal(await paneRead, true, 'the boot read failed; the pane read its own');
   assert.equal(calls.length, 4, 'three failed boot attempts, then one fresh pane read');
 });
 
 test('a boot read that fails with nobody waiting leaves a later pane read a fresh request', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const calls = [];
   fixture(t, {
     layout: storedLayout({ kind: 'session', id: 'flaky' }),
@@ -133,16 +163,22 @@ test('a boot read that fails with nobody waiting leaves a later pane read a fres
     },
   });
   startRestoredSessionReads();
-  await new Promise((resolve) => setTimeout(resolve, 400));
+  await backoff(t);
+  await backoff(t);
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(calls.length, 3);
   assert.equal(await requestSessionRead('flaky'), true);
   assert.equal(calls.length, 4);
 });
 
 test('a pane that fails its own read is not retried again', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const calls = [];
   fixture(t, { prefetchSession: async (id) => calls.push(id) < 0 });
-  assert.equal(await requestSessionRead('plain'), false);
+  const read = requestSessionRead('plain');
+  await backoff(t);
+  await backoff(t);
+  assert.equal(await read, false);
   assert.equal(calls.length, 3);
 });
 

@@ -3,9 +3,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
-// SWC transform (user: 빌드 과정이 느리다): no custom babel plugins exist, so
-// the babel-based @vitejs/plugin-react only cost time — SWC cuts the 3600-
-// module renderer transform roughly in half.
 import react from '@vitejs/plugin-react-swc';
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite';
 import type { OutputChunk } from 'rollup';
@@ -43,6 +40,20 @@ const visualizeAssetsPlugin = visualizeVendorAssets([
   { fileName: 'assets/echarts.min.js', source: 'node_modules/echarts/dist/echarts.min.js' },
   { fileName: 'assets/mermaid.min.js', source: 'node_modules/mermaid/dist/mermaid.min.js' },
 ]);
+
+// Each native-UI language as its own asset (out/main/assets/native-ui/<language>.json): main reads the one it speaks
+// (src/main/native-ui.ts) instead of carrying every translation in its bundle.
+const nativeUiCatalogAssets: Plugin = {
+  name: 'mixdog-native-ui-catalog-assets',
+  generateBundle() {
+    const source = resolve(__dirname, 'src/shared/native-ui-catalogs.json');
+    this.addWatchFile(source);
+    const catalogs = JSON.parse(readFileSync(source, 'utf8')) as Record<string, Record<string, string>>;
+    for (const [language, catalog] of Object.entries(catalogs)) {
+      this.emitFile({ type: 'asset', fileName: `assets/native-ui/${language}.json`, source: JSON.stringify(catalog) });
+    }
+  },
+};
 
 const buildInputsManifestPath = process.env.MIXDOG_BUILD_INPUTS_MANIFEST
   ? resolve(process.env.MIXDOG_BUILD_INPUTS_MANIFEST)
@@ -143,6 +154,8 @@ const selectedBuildTargets = new Set(
 );
 const buildTargetEnabled = (target: 'main' | 'preload' | 'renderer'): boolean =>
   selectedBuildTargets.size === 0 || selectedBuildTargets.has(target);
+
+const unminified = process.env.MIXDOG_DEV_UNMINIFIED === '1';
 
 const devRendererPort = (() => {
   const raw = process.env.MIXDOG_DEV_RENDERER_PORT;
@@ -319,13 +332,14 @@ export default defineConfig({
     plugins: [
       computerSourceVitePlugin(),
       visualizeAssetsPlugin,
+      nativeUiCatalogAssets,
       externalizeDepsPlugin({ exclude: ['qrcode'] }),
       recordBuildInputsPlugin('main'),
     ].filter(Boolean) as Plugin[],
     esbuild: { keepNames: true },
     build: {
       reportCompressedSize: false,
-      minify: process.env.MIXDOG_DEV_UNMINIFIED === '1' ? false : 'esbuild',
+      minify: unminified ? false : 'esbuild',
       rollupOptions: {
         input: {
           index: resolve(__dirname, 'src/main/index.ts'),
@@ -339,7 +353,7 @@ export default defineConfig({
     esbuild: { keepNames: true },
     build: {
       reportCompressedSize: false,
-      minify: process.env.MIXDOG_DEV_UNMINIFIED === '1' ? false : 'esbuild',
+      minify: unminified ? false : 'esbuild',
       rollupOptions: {
         input: {
           index: resolve(__dirname, 'src/preload/index.ts'),
@@ -432,7 +446,7 @@ export default defineConfig({
       target: 'chrome144',
       reportCompressedSize: false,
       // electron-vite defaults the renderer to minify:false (~35% more brotli bytes); build.cssMinify follows this value.
-      minify: process.env.MIXDOG_DEV_UNMINIFIED === '1' ? false : 'esbuild',
+      minify: unminified ? false : 'esbuild',
       modulePreload: { polyfill: false },
       rollupOptions: {
         input: {
@@ -479,8 +493,8 @@ export default defineConfig({
       inlineBootScript,
       remoteWebrtcSenderCspPlugin(),
       firstScreenHints,
-      // The phone downloads its side-sheet panes ahead of time and evaluates
-      // them on the first open (use-app-boot.ts phoneSheetPaneWarmups).
+      // Chunks the idle lane downloads ahead of time; each is evaluated on its
+      // first open (use-app-boot.ts).
       chunkPrefetchPlugin({
         diff: resolve(__dirname, 'src/renderer/DiffView.lazy.tsx'),
         terminal: resolve(__dirname, 'src/renderer/TerminalPane.tsx'),
@@ -488,6 +502,16 @@ export default defineConfig({
         visualize: resolve(__dirname, 'src/renderer/VisualizePane.tsx'),
         editor: resolve(__dirname, 'src/renderer/EditorPane.lazy.tsx'),
         settings: resolve(__dirname, 'src/renderer/settings/SettingsView.tsx'),
+        studio: resolve(__dirname, 'src/renderer/StudioView.tsx'),
+        'session-goal': resolve(__dirname, 'src/renderer/SessionGoalIsland.tsx'),
+        'utility-dock': resolve(__dirname, 'src/renderer/UtilityDock.tsx'),
+        'usage-flyout': resolve(__dirname, 'src/renderer/SidebarUsage.tsx'),
+        'sidebar:projects': resolve(__dirname, 'src/renderer/ProjectsView.tsx'),
+        'sidebar:workflows': resolve(__dirname, 'src/renderer/WorkflowsView.tsx'),
+        'sidebar:extensions': resolve(__dirname, 'src/renderer/ExtensionsView.tsx'),
+        'sidebar:skills': resolve(__dirname, 'src/renderer/SkillsView.tsx'),
+        'sidebar:schedules': resolve(__dirname, 'src/renderer/SchedulesView.tsx'),
+        'sidebar:webhooks': resolve(__dirname, 'src/renderer/WebhooksView.tsx'),
       }),
       react(),
       // A font of a package that really lives on another drive (a linked node_modules): scripts/dev-linked-assets.ts.
@@ -500,7 +524,7 @@ export default defineConfig({
           mkdirSync(outDir, { recursive: true });
           writeFileSync(
             join(outDir, '.renderer-build-mode.json'),
-            `${JSON.stringify({ minified: process.env.MIXDOG_DEV_UNMINIFIED !== '1' })}\n`
+            `${JSON.stringify({ minified: !unminified })}\n`
           );
         },
       },

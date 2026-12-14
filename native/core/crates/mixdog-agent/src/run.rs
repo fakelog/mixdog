@@ -427,6 +427,10 @@ pub struct RunFailure {
     pub provider: String,
     /// Fallbacks skipped before the failure surfaced.
     pub skipped_fallbacks: Vec<mixdog_protocol::SkippedFallback>,
+    /// Each billed compaction summary request of the turn before it failed.
+    pub summaries: Vec<crate::env::SummarySpend>,
+    /// The Stop-hook continuations the turn had made, for a route that goes on with it ([`Run::with_stop_continuations`]).
+    pub stop_continuations: u32,
 }
 
 /// The ask result: the terminal response plus the loop's aggregate usage.
@@ -438,6 +442,10 @@ pub struct RunOutput {
     pub input_excludes_cache: bool,
     /// Aggregate over every provider request of the ask.
     pub usage: Usage,
+    /// `usage` without the compaction summaries: the ask's chat requests alone.
+    pub chat_usage: Usage,
+    /// Each billed compaction summary request, in the order they were answered.
+    pub summaries: Vec<crate::env::SummarySpend>,
     pub last_turn_usage: Usage,
     pub first_turn_usage: Usage,
     pub iterations: u32,
@@ -474,6 +482,9 @@ pub struct Run {
     pub(crate) turn_limit_noticed: bool,
     pub(crate) turn_limit_ended: bool,
     pub(crate) last_usage: Option<Usage>,
+    /// `last_usage` over the chat requests alone.
+    pub(crate) chat_usage: Option<Usage>,
+    pub(crate) summaries: Vec<crate::env::SummarySpend>,
     pub(crate) first_turn_usage: Option<Usage>,
     pub(crate) response: Option<ModelResponse>,
     pub(crate) last_streamed_chars: usize,
@@ -583,6 +594,8 @@ pub struct Run {
     pub(crate) outside: bool,
     /// When the agent outside must have the answer to the call the run makes now ([`crate::handed`]); its calls carry it.
     pub(crate) answer_by: crate::tools::AnswerBy,
+    /// The number of the model response whose calls run now ([`crate::batch::next_response`]); a new one once its batch is over.
+    pub(crate) response_number: u64,
     /// Pointer coordinate convention override for handed calls (`None` asks `self.provider.computer_coordinate_space` on the resolved model).
     pub(crate) computer_coordinate_space: Option<mixdog_core_api::domain::computer::CoordinateSpace>,
     /// Concrete model id last reported by [`StreamEvent::ServedModel`] on the active attempt/turn (e.g. a Devin router assignment).
@@ -686,6 +699,8 @@ impl Run {
             turn_limit_noticed: false,
             turn_limit_ended: false,
             last_usage: None,
+            chat_usage: None,
+            summaries: Vec::new(),
             first_turn_usage: None,
             response: None,
             last_streamed_chars: 0,
@@ -746,6 +761,7 @@ impl Run {
             unprojected: false,
             outside: false,
             answer_by: Default::default(),
+            response_number: crate::batch::next_response(),
             computer_coordinate_space: None,
             served_model: None,
             skipped_fallbacks: Vec::new(),
@@ -870,6 +886,8 @@ impl Run {
                 transcript: self.messages,
                 carry: self.carry,
                 skipped_fallbacks: self.skipped_fallbacks,
+                summaries: self.summaries,
+                stop_continuations: self.no_tool.stop_continuations,
             }),
         }
     }
@@ -895,6 +913,9 @@ impl Run {
                 crate::send::SendResult::Proceed(response) => *response,
             };
             self.settle_send(&response)?;
+            if crate::no_tool::deadline_reached(response.stop.as_ref()) {
+                return self.end_at_deadline(response).await;
+            }
             // A turn without client tool calls is not automatically the final
             // answer: each case owns a bounded recovery ladder.
             if response.tool_calls.is_empty() {
@@ -945,7 +966,7 @@ impl Run {
         if let Some(skills) = self.env.skills.clone() {
             for (content, initial, message, ticket) in std::mem::take(&mut self.pending_skill_prompts) {
                 let before = self.messages.len();
-                let applied = skills.select(&content, initial, &mut self.messages).await;
+                let applied = skills.select(&content, initial, message.typed, &mut self.messages).await;
                 let added: Vec<AgentMessage> = self.messages[before..].to_vec();
                 for added in &added {
                     self.env.sink.commit(added).await.map_err(AgentError::Commit)?;
@@ -989,6 +1010,7 @@ impl Run {
         self.context_overflow_retry_used = false;
         self.model_notice_injected_this_iteration = false;
         self.iterations += 1;
+        let model = if response.model.is_empty() { self.model.clone() } else { response.model.clone() };
         if let Some(log) = &self.env.failures {
             let sent_at = self.send_started_ms;
             log.provider_send(crate::env::ProviderSend {
@@ -998,12 +1020,10 @@ impl Run {
                 tool_resume_ms: self.last_tool_batch_ended_ms.map(|ended| sent_at - ended),
                 message_count: self.messages.len(),
             });
-        }
-        if let Some(log) = &self.env.failures {
             log.request_usage(crate::env::RequestUsage {
                 iteration: self.iterations,
                 provider: self.provider.id().to_string(),
-                model: if response.model.is_empty() { self.model.clone() } else { response.model.clone() },
+                model: model.clone(),
                 requested_model: self.model.clone(),
                 source_type: self.config.options.request_kind.clone(),
                 usage: response.usage.clone(),
@@ -1011,6 +1031,7 @@ impl Run {
         }
         let had_usage = self.last_usage.is_some();
         self.last_usage = Some(add_usage(self.last_usage.take(), &response.usage));
+        self.chat_usage = Some(add_usage(self.chat_usage.take(), &response.usage));
         if !had_usage {
             self.first_turn_usage = self.last_usage.clone();
         }
@@ -1025,7 +1046,7 @@ impl Run {
         self.throw_if_aborted()?;
         let (reasoning_tokens, reasoning_tokens_complete) = reasoning_usage(&response.usage);
         let delta = UsageDelta {
-            model: if response.model.is_empty() { self.model.clone() } else { response.model.clone() },
+            model,
             requested_model: self.model.clone(),
             delta_tool_calls: response.tool_calls.len() as u64,
             request_ms: response.request_ms.unwrap_or_else(|| (self.env.clock.now_ms() - self.request_started_ms).max(0) as u64),
@@ -1070,6 +1091,7 @@ impl Run {
         let response = self.response.unwrap_or_default();
         let last_turn_usage = response.usage.clone();
         let usage = self.last_usage.unwrap_or_else(|| last_turn_usage.clone());
+        let chat_usage = self.chat_usage.unwrap_or_else(|| last_turn_usage.clone());
         let first_turn_usage = self.first_turn_usage.clone().unwrap_or_else(|| last_turn_usage.clone());
         let usage_segments =
             self.env.route.as_ref().map(|route| route.usage_segments(&usage, (&self.provider.id().to_string(), &self.model))).unwrap_or_default();
@@ -1091,6 +1113,8 @@ impl Run {
             reaction_completed,
             termination,
             usage,
+            chat_usage,
+            summaries: self.summaries,
             last_turn_usage,
             first_turn_usage,
             iterations: self.iterations,

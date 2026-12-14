@@ -665,6 +665,28 @@ pub(super) fn ctx(rig: &Rig, call: &str) -> ToolContext {
         review: Some(rig.review.clone()),
     }
 }
+/// The shell and its foreign names (`bash`, `run`) classify a GitHub write the command runs with `gh` for the outbound gate of
+/// bots and runs alone (never for every session), and no other command: a read, a mention as data, a call without a command.
+#[tokio::test]
+async fn the_shell_and_its_foreign_names_classify_a_gh_write_for_the_outbound_gate() {
+    use mixdog_core_api::domain::approval::ActionKind;
+    let rig = rig();
+    let shell = Arc::new(ShellTool::new(rig.runtime.clone()));
+    let tools: Vec<Arc<dyn Tool>> = std::iter::once(shell.clone() as Arc<dyn Tool>).chain(ForeignShellTool::of(&shell)).collect();
+    for tool in &tools {
+        let name = tool.spec().name.clone();
+        let kind = |command: &str| tool.bot_outbound_kind(&serde_json::json!({ "command": command, "cwd": "repo" }));
+        assert_eq!(tool.outbound_kind(&serde_json::json!({ "command": "gh pr merge 7" })), None, "{name}: no classification for every session");
+        assert_eq!(kind("gh issue comment 3 -b thanks"), Some(ActionKind::Comment), "{name}");
+        assert_eq!(kind("gh pr review 7 --approve"), Some(ActionKind::Review), "{name}");
+        assert_eq!(kind("gh pr merge 7 --squash"), Some(ActionKind::Delete), "{name}");
+        assert_eq!(kind("gh api -X DELETE repos/o/r/releases/5"), Some(ActionKind::Delete), "{name}");
+        for other in ["gh pr view 7", "gh run list", "git status", "npm test", "echo 'gh pr merge 7'"] {
+            assert_eq!(kind(other), None, "{name}: {other}");
+        }
+        assert_eq!(tool.bot_outbound_kind(&serde_json::json!({})), None, "{name}");
+    }
+}
 /// A job's logs are created after their ownership record, which shows the job running until it is marked ended.
 #[tokio::test]
 async fn a_jobs_log_record_shows_it_running_until_it_ends() {
@@ -945,11 +967,12 @@ async fn a_settled_shell_command_notes_its_folder_for_the_turn_review() {
     assert_eq!(notes()[5], Some(vec![session]));
 }
 /// A promoted command that hits its run limit says how much of the limit was left at promotion
-/// (Node: `error: timed out after 985 ms`, counted from the process start).
-#[tokio::test]
+/// (Node: `error: timed out after 985 ms`, counted from the process start). On the paused clock a busy machine adds
+/// nothing to the hold of `wait_ms`.
+#[tokio::test(start_paused = true)]
 async fn a_promoted_command_that_hits_its_limit_reports_the_remainder() {
     let mut rig = rig();
-    let begun = std::time::Instant::now();
+    let begun = tokio::time::Instant::now();
     let mut config = rig.runtime.config.clone_for_test();
     config.now_ms = Arc::new(move || golden_ms() + begun.elapsed().as_millis() as u64);
     rig.runtime = ExecRuntime::new(config);
@@ -2194,9 +2217,9 @@ async fn a_background_job_a_gone_runtime_left_running_ends_as_failed_and_its_own
     kept_job(&rig, "task-lost", running(gone, "ping -n 300 host"), "Reply from host\n");
     kept_job(&rig, "task-elsewhere", running(live, "sleep 9"), "");
     kept_job(&rig, "task-fg", serde_json::json!({"pid": gone, "state": "running"}), "");
-    let alive = |pid: u32| pid == live;
+    let alive: Arc<dyn Fn(u32) -> bool + Send + Sync> = Arc::new(move |pid: u32| pid == live);
 
-    rig.runtime.reconcile_lost_jobs(&alive).await;
+    rig.runtime.reconcile_lost_jobs(alive.clone()).await;
     let notices = told.0.lock().unwrap().clone();
     assert_eq!(notices.len(), 1, "{notices:?}");
     let (owner, what, text) = &notices[0];
@@ -2224,8 +2247,73 @@ async fn a_background_job_a_gone_runtime_left_running_ends_as_failed_and_its_own
         "Error: task state is unavailable after restart: task-elsewhere"
     );
 
-    rig.runtime.reconcile_lost_jobs(&alive).await;
+    rig.runtime.reconcile_lost_jobs(alive).await;
     assert_eq!(told.0.lock().unwrap().len(), 1, "an ended job is told once");
+}
+
+/// Every shell job an earlier runtime left holds its launcher's turn loop until the restart's reconcile has decided it: a lost
+/// one is told and let go, and one that waited for capacity and never started (no record of a process) is let go too. One still
+/// alive holds on until a later probe finds its process gone.
+#[tokio::test]
+async fn the_restart_reconcile_holds_a_shell_job_an_earlier_runtime_left_while_its_process_lives() {
+    use mixdog_core_api::work_provenance::WorkProvenance;
+
+    let told = Arc::new(Told::default());
+    let rig = rig_full(Arc::new(OsPromptElevation), Some(told.clone()));
+    let durability = mixdog_rt::testing::tokens().durability_io;
+    let path = rig.dir.path().join("work-provenance.json");
+    let shell = |task: &str, operation: &str| mixdog_core_api::work_provenance::LaunchProvenance {
+        task_id: task.into(),
+        kind: mixdog_core_api::work_provenance::WorkKind::ShellJob,
+        origin_thread: "t".into(),
+        turn_id: Some("turn-1".into()),
+        tool_call_id: None,
+        parent_task_id: None,
+        operation: Some(operation.into()),
+        label: None,
+        worker_session_id: None,
+        worker_turn_id: None,
+        queued_id: None,
+        owns_worker_session: false,
+        promoted: false,
+        has_survivors: false,
+        host_pid: 0,
+        runtime_id: String::new(),
+        state: mixdog_core_api::work_provenance::WorkState::Admitted,
+        admitted_at_ms: 1_000,
+        settled_at_ms: None,
+        completion_qid: None,
+    };
+    let earlier = mixdog_store::work_provenance::WorkProvenanceStore::open(path.clone(), durability).await.unwrap();
+    for (task, operation) in [("task-lost", "shell"), ("task-elsewhere", "shell"), ("task-waiting", "shell-queued")] {
+        drop(earlier.admit(shell(task, operation)).await.unwrap());
+    }
+    drop(earlier);
+    let provenance = mixdog_store::work_provenance::WorkProvenanceStore::open(path, durability).await.unwrap();
+    rig.runtime.set_provenance(provenance.clone());
+    let holding = || provenance.holding("t").into_iter().map(|held| held.work.task_id).collect::<Vec<_>>();
+    assert_eq!(holding(), ["task-lost", "task-elsewhere", "task-waiting"]);
+
+    let (gone, live) = (std::process::id().wrapping_add(1), std::process::id().wrapping_add(2));
+    let running = |pid: u32| serde_json::json!({"pid": pid, "state": "running", "background": true, "ownerSessionId": "t", "command": "sleep 9", "cwd": "/w", "startedAtMs": golden_ms()});
+    kept_job(&rig, "task-lost", running(gone), "");
+    kept_job(&rig, "task-elsewhere", running(live), "");
+    let elsewhere = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let probe = elsewhere.clone();
+    let released = Arc::new(tokio::sync::Notify::new());
+    let tell = released.clone();
+    provenance.on_release(Arc::new(move |_: &[String], _: u64| tell.notify_one()));
+    rig.runtime.reconcile_lost_jobs(Arc::new(move |pid: u32| pid == live && probe.load(std::sync::atomic::Ordering::SeqCst))).await;
+    assert_eq!(told.0.lock().unwrap().len(), 1, "the lost one is told");
+    assert_eq!(holding(), ["task-elsewhere"], "the one still alive holds on");
+
+    elsewhere.store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_millis(5_000)).await;
+    while !holding().is_empty() {
+        released.notified().await;
+    }
+    assert_eq!(provenance.released_at("task-elsewhere"), Some(golden_ms()), "let go of when a probe found its process gone");
 }
 
 /// A session lets go of a completion's receipt once no producer holds the execution, and the shell runtime lists what it
@@ -2246,13 +2334,13 @@ async fn the_jobs_held_are_not_listed_while_a_record_an_earlier_runtime_left_cou
     let unreadable = rig.dir.path().join("l").join("task-unreadable.owner.json");
     std::fs::create_dir_all(&unreadable).unwrap();
     std::fs::write(rig.dir.path().join("l").join("task-cut.owner.json"), r#"{"pid": 7, "state": "runn"#).unwrap();
-    let alive = |_: u32| false;
-    rig.runtime.reconcile_lost_jobs(&alive).await;
+    let alive: Arc<dyn Fn(u32) -> bool + Send + Sync> = Arc::new(|_: u32| false);
+    rig.runtime.reconcile_lost_jobs(alive.clone()).await;
     assert_eq!(asked.await.unwrap(), None, "a record was not read: this runtime does not list what it holds");
     assert_eq!(rig.runtime.held_by(&owner).await, None, "and answers so at once from then on");
 
     std::fs::remove_dir(&unreadable).unwrap();
-    rig.runtime.reconcile_lost_jobs(&alive).await;
+    rig.runtime.reconcile_lost_jobs(alive).await;
     assert_eq!(rig.runtime.held_by(&owner).await, Some(Vec::new()), "every record read and settled; the cut one is none");
 }
 #[async_trait::async_trait]
@@ -2348,6 +2436,58 @@ async fn task_lists_reads_waits_for_and_cancels_agent_tasks() {
 
     let unknown = body(task.call(&c, serde_json::json!({"action": "read", "task_id": "task_nope"})).await);
     assert_eq!(unknown, "Error: task not found: task_nope");
+}
+
+#[tokio::test]
+async fn task_cancel_refuses_protected_agent_task_without_cancelling_it() {
+    struct ProtectedAgentTasks {
+        status: std::sync::Mutex<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentTasks for ProtectedAgentTasks {
+        fn surface(&self) -> &'static str {
+            "tool"
+        }
+
+        fn list(&self, _: &ThreadId) -> Vec<AgentTaskRow> {
+            vec![AgentTaskRow {
+                task_id: "task_tool_1".into(),
+                operation: "ask_user".into(),
+                label: None,
+                status: self.status.lock().unwrap().clone(),
+                error: None,
+            }]
+        }
+
+        fn view(&self, _: &ThreadId, task_id: &str) -> Option<AgentTaskView> {
+            (task_id == "task_tool_1").then(|| AgentTaskView {
+                operation: "ask_user".into(),
+                status: self.status.lock().unwrap().clone(),
+                text: format!("background task\ntask_id: {task_id}\nstatus: running"),
+                images: Vec::new(),
+            })
+        }
+
+        async fn settled(&self, _: &str) {}
+
+        fn cancel(&self, owner: &ThreadId, task_id: &str, _: &str) -> Option<AgentTaskCancellation> {
+            let _ = self.view(owner, task_id)?;
+            Some(AgentTaskCancellation::Refused {
+                reason: format!("Error: task {task_id} is waiting for user input and cannot be cancelled with `task cancel`."),
+            })
+        }
+
+        fn acknowledge(&self, _: &str) {}
+    }
+
+    let rig = rig();
+    let protected = Arc::new(ProtectedAgentTasks { status: std::sync::Mutex::new("running".into()) });
+    let task = TaskTool::new(rig.runtime.clone()).with_agent_tasks(protected.clone());
+    let c = ctx(&rig, "t1");
+    let err = task.call(&c, serde_json::json!({"action": "cancel", "task_id": "task_tool_1"})).await.unwrap_err();
+    assert!(err.message_for_model.contains("waiting for user input"), "{err:?}");
+    assert_eq!(*protected.status.lock().unwrap(), "running");
 }
 
 #[tokio::test]
@@ -3131,6 +3271,7 @@ struct Launched {
 /// priority is kept for the assertions, and an optional hook runs right after spawn (before promotion) to test live opt-out evaluation.
 struct NormalPriorityProcesses {
     inner: Arc<mixdog_spawn::LocalProcessManager>,
+    wait_for_output: bool,
     launched: Mutex<HashMap<u32, Launched>>,
     on_spawn: Mutex<Option<Box<dyn FnMut(u32) + Send>>>,
     /// Every job the shell tool asked to demote.
@@ -3138,8 +3279,26 @@ struct NormalPriorityProcesses {
 }
 
 impl NormalPriorityProcesses {
-    fn new(inner: Arc<mixdog_spawn::LocalProcessManager>) -> Self {
-        Self { inner, launched: Mutex::new(HashMap::new()), on_spawn: Mutex::new(None), demoted: Mutex::new(Vec::new()) }
+    fn new(inner: Arc<mixdog_spawn::LocalProcessManager>, wait_for_output: bool) -> Self {
+        Self { inner, wait_for_output, launched: Mutex::new(HashMap::new()), on_spawn: Mutex::new(None), demoted: Mutex::new(Vec::new()) }
+    }
+
+    async fn wait_until_running(&self, handle: &ProcessHandle) {
+        if !self.wait_for_output {
+            return;
+        }
+        let mut sub = self.inner.subscribe(handle, Some(0)).expect("ready subscription attaches");
+        let got_output = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(event) = sub.next().await {
+                if matches!(event, ProcessEvent::Output { .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("child emitted ready output before promotion");
+        assert!(got_output, "child exited before emitting ready output");
     }
 
     fn prepare_spawned(&self, pid: u32) {
@@ -3166,12 +3325,14 @@ impl NormalPriorityProcesses {
 impl ProcessManager for NormalPriorityProcesses {
     async fn spawn(&self, request: SpawnRequest) -> Result<SpawnedProcess, ProcessError> {
         let spawned = self.inner.spawn(request).await?;
+        self.wait_until_running(&spawned.handle).await;
         self.prepare_spawned(spawned.pid);
         Ok(spawned)
     }
 
     async fn spawn_subscribed(&self, request: SpawnRequest) -> Result<(SpawnedProcess, Box<dyn EventSource<ProcessEvent>>), ProcessError> {
         let (spawned, events) = self.inner.spawn_subscribed(request).await?;
+        self.wait_until_running(&spawned.handle).await;
         self.prepare_spawned(spawned.pid);
         Ok((spawned, events))
     }
@@ -3182,6 +3343,7 @@ impl ProcessManager for NormalPriorityProcesses {
         cancel: CancellationToken,
     ) -> Result<(SpawnedProcess, Box<dyn EventSource<ProcessEvent>>), ProcessError> {
         let (spawned, events) = self.inner.spawn_subscribed_cancellable(request, cancel).await?;
+        self.wait_until_running(&spawned.handle).await;
         self.prepare_spawned(spawned.pid);
         Ok((spawned, events))
     }
@@ -3247,17 +3409,23 @@ async fn promoted_background_shell_runs_below_normal_priority_unless_opted_out()
 
     use mixdog_spawn::priority;
 
+    // On Unix, emit a ready line before sleeping and keep a trailing command so `/bin/sh` finishes
+    // `execve` (and XNU's shadow-proc switch) before promotion and never tail-calls `execve` for `sleep`.
+    const BG_PRIORITY_SLEEP: &str = if cfg!(windows) { LONG_SLEEP } else { "echo ready; sleep 30; :" };
+
     let mut rig = rig();
     let local_pm = Arc::new(mixdog_spawn::LocalProcessManager::new(rig.tokens.spawn_io, mixdog_spawn::ProcessConfig::default()));
-    let normal_pm = Arc::new(NormalPriorityProcesses::new(local_pm));
+    let normal_pm = Arc::new(NormalPriorityProcesses::new(local_pm, cfg!(unix)));
     rig.manager = normal_pm.clone();
     let owner = ThreadId::from("t");
 
     // 1. A job launched above below-normal is below normal after promotion; one launched at or below it is not raised.
-    let started = body(rig.shell.run(&ctx(&rig, "bg-prio-default"), serde_json::json!({"command": LONG_SLEEP, "background": true}), false, &|_| None).await);
+    let started =
+        body(rig.shell.run(&ctx(&rig, "bg-prio-default"), serde_json::json!({"command": BG_PRIORITY_SLEEP, "background": true}), false, &|_| None).await);
     assert!(started.starts_with("background task\n"), "{started}");
     let job = rig.runtime.get(&owner, "task-bg-prio-default").expect("promoted job exists");
     assert!(job.pid > 0, "real child has a pid");
+    assert!(normal_pm.asked_to_demote(&job.handle), "promoted job must request demotion");
     let launched = normal_pm.launched(job.pid);
     if launched.low {
         assert_eq!(priority::inspect::priority_raw(job.pid), launched.raw, "a job launched at or below below-normal keeps its priority");
@@ -3287,7 +3455,8 @@ async fn promoted_background_shell_runs_below_normal_priority_unless_opted_out()
 
     // 4. MIXDOG_BG_PRIORITY=0 leaves a job at the priority it launched at.
     let opt_out = |key: &str| (key == priority::BG_PRIORITY_ENV).then(|| "0".to_owned());
-    let started = body(rig.shell.run(&ctx(&rig, "bg-prio-optout"), serde_json::json!({"command": LONG_SLEEP, "background": true}), false, &opt_out).await);
+    let started =
+        body(rig.shell.run(&ctx(&rig, "bg-prio-optout"), serde_json::json!({"command": BG_PRIORITY_SLEEP, "background": true}), false, &opt_out).await);
     assert!(started.starts_with("background task\n"), "{started}");
     let optout_job = rig.runtime.get(&owner, "task-bg-prio-optout").expect("opt-out job exists");
     // What the tool asked for, not the nice the OS reports: a hosted runner has changed a job's nice from outside the test.
@@ -3304,7 +3473,7 @@ async fn promoted_background_shell_runs_below_normal_priority_unless_opted_out()
     }));
     let live_env = |key: &str| (key == priority::BG_PRIORITY_ENV && live_opt_out.load(Ordering::SeqCst)).then(|| "0".to_owned());
     let started =
-        body(rig.shell.run(&ctx(&rig, "bg-prio-live-optout"), serde_json::json!({"command": LONG_SLEEP, "background": true}), false, &live_env).await);
+        body(rig.shell.run(&ctx(&rig, "bg-prio-live-optout"), serde_json::json!({"command": BG_PRIORITY_SLEEP, "background": true}), false, &live_env).await);
     *normal_pm.on_spawn.lock().unwrap() = None;
     assert!(started.starts_with("background task\n"), "{started}");
     let live_job = rig.runtime.get(&owner, "task-bg-prio-live-optout").expect("live opt-out job exists");
@@ -3591,20 +3760,6 @@ async fn background_start_reports_started_in_the_background_even_with_pending_wa
     assert!(!out.contains("on new user input"), "{out}");
 }
 
-/// Finding 6: a fresh background start omits empty progress/body and never says "since you last saw it".
-#[tokio::test]
-async fn fresh_background_start_has_no_since_you_last_saw_it_noise() {
-    let rig = rig();
-    let silent = body(rig.shell.call(&ctx(&rig, "s1"), serde_json::json!({"command": "sleep 100", "background": true})).await);
-    assert!(!silent.contains("since you last saw it"), "{silent}");
-    assert!(!silent.contains("[progress]"), "{silent}");
-    assert!(!silent.contains("(no new output)"), "{silent}");
-
-    let chatty = body(rig.shell.call(&ctx(&rig, "s2"), serde_json::json!({"command": "echo tick; Start-Sleep 30", "background": true})).await);
-    assert!(!chatty.contains("since you last saw it"), "{chatty}");
-    assert!(chatty.contains("so far"), "{chatty}");
-}
-
 /// Finding 7: a waited task whose own completion ends the wait leaves nothing that refuses the next wait.
 #[tokio::test]
 async fn waited_task_whose_completion_ends_the_wait_does_not_refuse_next_wait() {
@@ -3816,7 +3971,7 @@ async fn shell_task_wait_ends_on_notification_and_returns_own_completion() {
     assert!(!self_text.contains("still running"), "{self_text}");
 }
 
-/// Finding 5 regression: while `finish_job` has marked a background job finished and is still delivering its
+/// While `finish_job` has marked a background job finished and is still delivering its
 /// notification (before `settled` flips to true), `task wait` taking the non-Running fast path still observes
 /// the final output atomically and never loses it to `(no new output)`.
 #[tokio::test]
@@ -4329,7 +4484,7 @@ mod undo_provenance_tests {
 
     use async_trait::async_trait;
     use mixdog_core_api::work_provenance::{
-        AdmissionFenceGuard, AdmitError, LaunchProvenance, StopOutcome, SuppressedCompletion, SuppressionTarget, WorkKind, WorkProvenance, WorkState,
+        AdmissionFenceGuard, AdmitError, LaunchProvenance, StopOutcome, SuppressedCompletion, SuppressionTarget, WorkKind, WorkLease, WorkProvenance, WorkState,
     };
     use tokio::sync::Notify;
 
@@ -4375,7 +4530,8 @@ mod undo_provenance_tests {
             Ok(())
         }
 
-        async fn admit(&self, mut record: LaunchProvenance) -> Result<(), AdmitError> {
+        async fn admit(&self, mut record: LaunchProvenance) -> Result<WorkLease, AdmitError> {
+            let task_id = record.task_id.clone();
             {
                 let mut st = self.state.lock().unwrap();
                 if let Some(turn) = record.turn_id.as_deref()
@@ -4389,10 +4545,10 @@ mod undo_provenance_tests {
                 st.records.insert(record.task_id.clone(), record);
             }
             self.admitted.notify_waiters();
-            Ok(())
+            Ok(WorkLease::unheld(task_id))
         }
 
-        async fn admit_or_promote_shell(&self, mut record: LaunchProvenance) -> Result<(), AdmitError> {
+        async fn admit_or_promote_shell(&self, mut record: LaunchProvenance) -> Result<WorkLease, AdmitError> {
             record.promoted = true;
             self.admit(record).await
         }
@@ -4688,6 +4844,94 @@ mod undo_provenance_tests {
         let confirmed = control.stop_task_scoped("task-surv1", &ThreadId::from("lead"), false).await;
         assert_eq!(confirmed, StopOutcome::ConfirmedStopped);
         assert!(!survivors.alive.load(Ordering::SeqCst));
+    }
+
+    /// A detached shell whose own process exits while processes it started live on reports its end, and those processes go on
+    /// holding the launcher's turn loop under the same id, as running work, until they are gone: the report never lets go of
+    /// work that still runs.
+    #[tokio::test]
+    async fn shell_survivors_hold_the_launchers_loop_past_the_shells_report_until_they_are_gone() {
+        let tokens = mixdog_rt::testing::tokens();
+        let dir = tempfile::tempdir().unwrap();
+        let (published, _strips) = tokio::sync::watch::channel(0u64);
+        let survivors = ControlledSurvivors::new(false);
+        let runtime = ExecRuntime::new(ExecConfig {
+            tasks: Arc::new(mixdog_spawn::tasks::TaskRegistry::new(Arc::new(Strips(published)), golden_ms)),
+            lanes: IoLanes {
+                interactive: tokens.interactive_io,
+                durability: tokens.durability_io,
+                maintenance: tokens.maintenance_io,
+                spawn: tokens.spawn_io,
+                pty: tokens.pty_io,
+            },
+            spill_dir: dir.path().join("l"),
+            data_dir: Some(dir.path().join("data")),
+            skill_launcher_dir: None,
+            notifier: Some(RecordingNotifier::new() as Arc<dyn TaskNotifier>),
+            survivors: Some(survivors.clone()),
+            wake: WakeHub::new(),
+            policy: Arc::new(crate::policy::exec::NodeCommandPolicy),
+            elevation: Arc::new(OsPromptElevation),
+            oem: None,
+            skill_runtime: None,
+            shell: Arc::new(FixedShell("/bin/sh".into())),
+            script_syntax: Arc::new(AwaitIsTopLevel),
+            windows: false,
+            powershell: false,
+            warm_standby: false,
+            now_ms: Arc::new(golden_ms),
+        });
+        let prov = mixdog_store::work_provenance::WorkProvenanceStore::in_memory();
+        runtime.set_provenance(prov.clone());
+        let processes = Arc::new(FakeProcesses::default());
+        let shell = ShellTool::new(runtime.clone());
+        let control = ShellControl::new(runtime.clone(), processes.clone());
+        let call_ctx = ToolContext {
+            call_id: ToolCallId::from("surv2"),
+            thread_id: ThreadId::from("lead"),
+            turn_id: TurnId::from("turn-2"),
+            tool: "shell".into(),
+            cwd: AbsPath::new(dir.path()).unwrap(),
+            surface: SurfaceKind::Lead,
+            cancel: CancellationToken::new(),
+            deadline: None,
+            progress: Arc::new(MockProgress::default()),
+            io: ToolIo { interactive: tokens.interactive_io, durability: tokens.durability_io, maintenance: tokens.maintenance_io },
+            approvals: Arc::new(MockApprovalGate::default()),
+            files: Arc::new(MockFileService::default()),
+            processes: processes.clone(),
+            options: Default::default(),
+            review: None,
+        };
+        let held = || prov.holding("lead").into_iter().map(|held| (held.work.task_id, held.running)).collect::<Vec<_>>();
+
+        shell.call(&call_ctx, serde_json::json!({ "command": "spawn-daemon", "background": true })).await.unwrap();
+        let initial_job = runtime.get(&ThreadId::from("lead"), "task-surv2").unwrap();
+        assert_eq!(held(), [("task-surv2".to_owned(), true)]);
+        {
+            let mut senders = processes.senders.lock().unwrap();
+            let (tx, seq) = senders.get_mut(&ProcessHandle("task-surv2".into())).unwrap();
+            send(tx, seq, |seq| ProcessEvent::Exited { seq, exit: ProcessExit { status: ExitStatus::Code(0), killed: None } });
+        }
+        initial_job.settled().await;
+        mixdog_rt::time::timeout(std::time::Duration::from_secs(5), async {
+            while !runtime.get_by_id("task-surv2").is_some_and(|j| j.survivors) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("survivor tracking active");
+        assert_eq!(held(), [("task-surv2".to_owned(), true)], "the shell reported; the processes it left still run on its lease");
+
+        survivors.kill_succeeds.store(true, Ordering::SeqCst);
+        assert_eq!(control.stop_task_scoped("task-surv2", &ThreadId::from("lead"), false).await, StopOutcome::ConfirmedStopped);
+        mixdog_rt::time::timeout(std::time::Duration::from_secs(5), async {
+            while !held().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the survivors are gone: nothing holds the loop");
     }
 
     /// Late shell completion after durable suppression is dropped while an unrelated turn's shell

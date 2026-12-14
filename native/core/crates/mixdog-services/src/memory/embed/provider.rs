@@ -3,9 +3,6 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-
-/// An embedding computed in the background: the vector, `None` for an empty input, or the failure text.
-type QueryFuture = futures::future::BoxFuture<'static, Result<Option<Vec<f32>>, String>>;
 use std::time::Duration;
 
 use mixdog_js::js_trim;
@@ -26,6 +23,8 @@ use crate::tool_state::{StateTick, onnx_runtime_supported};
 
 type Loaded = Arc<OnceCell<Result<Embedder, String>>>;
 type Load = Arc<dyn Fn(EmbedConfig) -> Pin<Box<dyn Future<Output = Result<Embedder, String>> + Send>> + Send + Sync>;
+/// An embedding computed in the background: the vector, `None` for an empty input, or the failure text.
+type QueryFuture = futures::future::BoxFuture<'static, Result<Option<Vec<f32>>, String>>;
 
 pub(in crate::memory) struct Demand(Arc<EmbeddingProvider>);
 
@@ -509,10 +508,11 @@ impl EmbeddingProvider {
             let vectors = if let Backend::Remote(remote) = &provider.backend {
                 remote.embed(&texts, kind).await?
             } else {
-                let model = match match ready {
+                let model = match ready {
                     Some(model) => Some(model),
                     None => provider.warmup().await?,
-                } {
+                };
+                let model = match model {
                     Some(model) => model,
                     None if query_key.is_some() => return Ok(Vec::new()),
                     None => return Err("embedding model is not installed".to_owned()),

@@ -14,7 +14,7 @@
     "properties": {
       "task_id": {
         "type": "string",
-        "description": "Background task_id (shell or agent task_id, not a sess_* session id); required for read/wait/cancel."
+        "description": "Required for read/wait/cancel."
       },
       "action": {
         "type": "string",
@@ -29,7 +29,7 @@
       "timeout_ms": {
         "type": "integer",
         "minimum": 0,
-        "description": "Wait ceiling in ms; else current output at the ceiling. Default 300000; clamped to 10000-3600000."
+        "description": "Wait ceiling in ms; else current output at the ceiling. Default 240000; clamped to 10000-3600000."
       },
       "output": {
         "type": "string",

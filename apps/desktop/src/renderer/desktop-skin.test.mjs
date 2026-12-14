@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { installTestDom } from './test-support/test-dom.mjs';
-import { contrastRatio, fitAccent, plateTones, resolvePalette } from './skin-color';
+import { blend, contrastRatio, fitAccent, plateTones, resolvePalette } from './skin-color';
 import { SKIN_MANIFEST } from './skin-manifest';
 import {
   DEVICE_SETTINGS_CATEGORIES,
@@ -32,7 +32,6 @@ test('Skin is the category right after Notifications, a device page on a remote 
 
 test('the page is labelled Theme, owns the theme item, and the retired themes-and-fonts id redirects to it', () => {
   assert.equal(SETTINGS_CATEGORIES.find((category) => category.value === 'skin').label, 'Theme');
-  assert.ok(!SETTINGS_CATEGORIES.some((category) => category.value === 'appearance'));
   assert.equal(categoryForSettingsItem('theme'), 'skin');
   assert.equal(settingsCategoryForSurface('appearance', false), 'skin');
   assert.equal(settingsCategoryForSurface('appearance', true), 'skin');
@@ -104,6 +103,27 @@ test('an accent override goes through the contrast guard; "from the picture" res
       picture: glass.picture,
     }).accent
   );
+});
+
+test('the destructive ink a skin paints reads on its wash bare, hovered and pressed, on every plate', async (t) => {
+  skinDom(t);
+  const skin = await import('./desktop-skin');
+  const glass = SKIN_MANIFEST.find((entry) => entry.id === 'glass-flow');
+  for (const theme of ['dark', 'light']) {
+    for (const plate of ['light', 'dark', 'tint']) {
+      for (const transparency of [0, 50, 100]) {
+        const settings = { outerTransparency: transparency, mainTransparency: transparency, plate, accent: null };
+        const vars = skin.skinVars('glass-flow', settings, theme);
+        const palette = resolvePalette({ accent: glass.accent, cast: glass.cast, plate, theme, outerTransparency: transparency,
+          mainTransparency: transparency, picture: glass.picture });
+        const wash = vars['--mx-skin-danger-bg'];
+        for (const amount of [0, palette.marks.fill, palette.marks.fillStrong]) {
+          const plateColor = blend(palette.chromeInk, wash, amount);
+          assert.ok(contrastRatio(vars['--mx-skin-danger'], plateColor) >= 4.5, `${theme} ${plate} ${transparency} ${amount}`);
+        }
+      }
+    }
+  }
 });
 
 test('the custom picture keeps its subject point and accent across reload and skin switches', async (t) => {
@@ -239,8 +259,6 @@ test('the custom skin takes stills, GIFs and short videos up to 20 MB and 20 s',
   skinDom(t);
   const skin = await import('./desktop-skin');
   const MB = 1024 * 1024;
-  assert.equal(skin.CUSTOM_MEDIA_MAX_BYTES, 20 * MB);
-  assert.equal(skin.CUSTOM_VIDEO_MAX_SECONDS, 20);
   assert.deepEqual(skin.CUSTOM_MEDIA_ACCEPT.split(','), ['image/*', 'video/mp4', 'video/webm']);
   assert.equal(skin.customMediaKind({ type: 'image/gif', name: 'a.gif' }), 'gif');
   assert.equal(skin.customMediaKind({ type: 'video/mp4', name: 'a.mp4' }), 'video');

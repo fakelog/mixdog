@@ -71,7 +71,7 @@ fn continue_case(want_error: bool) -> Value {
             "live": { "effortAuto": true, "effort": null, "fast": false, "model": "gpt-5", "modelParameters": {}, "preset": null, "provider": "anthropic-oauth" },
             "meta": { "contextWindow": 128000, "id": "x", "maxContextWindow": 200000, "name": "Model X", "provider": "y", "serviceTiers": ["ultrafast"], "supportsFastMode": false },
             "request": { "effort": "bogus", "fast": false, "model": "o3", "provider": " openai " },
-            "error": "effort must be one of auto, none, minimal, low, medium, high, xhigh, max, ultra"
+            "error": "effort must be one of auto, none, minimal, low, medium, high, xhigh, max, ultra, persistent"
         })
     } else {
         json!({
@@ -136,7 +136,7 @@ async fn schedule_queues_the_latest_quota_failure_under_the_sessions_route() {
         entry.to_value(),
         json!({
             "sessionId": "t", "turnKey": "turn:abc", "provider": "openai", "model": "gpt-5", "resetAt": 1_750_000_000_000u64,
-            "attempts": 0, "generation": 1, "routeProvider": "anthropic", "routeModel": "claude-x",
+            "attempts": 0, "generation": 1, "routeProvider": "anthropic", "routeModel": "claude-x", "manual": true,
         })
     );
     // A duplicate op does not queue again under a new generation.

@@ -124,18 +124,15 @@ fn permanent(error: &PortError) -> bool {
     matches!(error, PortError::NotFound { .. } | PortError::Invalid { .. } | PortError::Denied(_) | PortError::Refused { .. })
 }
 
-/// The truthiness of a JS value.
-fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        Some(_) => true,
-    }
-}
+use mixdog_js::truthy_opt as truthy;
 
 fn text<'a>(map: &'a Map<String, Value>, key: &str) -> &'a str {
     map.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// Whether two routes (or a route and a session record) name the same provider and model.
+fn same_model(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    text(a, "provider") == text(b, "provider") && text(a, "model") == text(b, "model")
 }
 
 /// Whether the thread has a materialized session: the one query the directory, `contextStatus`, `getSessionUsage` and the
@@ -194,6 +191,9 @@ pub fn held_route_pick(route: &Route) -> Route {
     }
     if truthy(route.get("selectedContextWindow")) {
         put("selectedContextWindow", route["selectedContextWindow"].clone());
+    }
+    if truthy(route.get("account")) {
+        put("account", route["account"].clone());
     }
     for key in ["routeFallbacks", "routeFallbackSource"] {
         if let Some(value) = route.get(key) {
@@ -351,6 +351,7 @@ impl SessionRoutes {
         }
         fields.insert("contextTokens".into(), or_null("contextTokens"));
         fields.insert("selectedContextWindow".into(), or_null("selectedContextWindow"));
+        fields.insert("account".into(), or_null("account"));
         fields.extend(self.fallback_fields(thread, header, route).await?);
         if !self.session.update_route(thread, fields.clone(), cross_provider).await? {
             let mut unset = Vec::new();
@@ -381,7 +382,7 @@ impl SessionRoutes {
     }
 
     async fn switch_to(&self, thread: &ThreadId, header: &Header, route: &Route) -> Result<Option<Value>, PortError> {
-        if text(route, "provider") == text(header, "provider") && text(route, "model") == text(header, "model") {
+        if same_model(route, header) {
             self.update_to(thread, header, route, false).await?;
             return Ok(None);
         }
@@ -436,7 +437,7 @@ impl SessionRoutes {
             }
             set.insert("pendingRoute".into(), Value::Object(pick));
         }
-        if text(&header, "provider") != text(&route, "provider") || text(&header, "model") != text(&route, "model") {
+        if !same_model(&header, &route) {
             return if set.is_empty() { Ok(()) } else { self.threads.patch_header(thread, set, Vec::new()).await };
         }
         let mut unset = Vec::new();
@@ -534,7 +535,7 @@ impl SessionRoutes {
             self.threads.patch_header(thread, Map::new(), vec!["pendingRoute".into()]).await?;
         }
         self.pending_lock().remove(&key);
-        let same_model = text(&route, "provider") == text(&header, "provider") && text(&route, "model") == text(&header, "model");
+        let same_model = same_model(&route, &header);
         if self.route_committed(thread).await? {
             if !options.switch_established() {
                 return Ok(Followed::default());
@@ -591,7 +592,7 @@ impl SessionRoutes {
                 if cleared?.is_none() {
                     self.pending_lock().remove(thread.as_str());
                     // A pick restored from disk may not have been installed in this process's chooser.
-                    if text(&selected, "provider") == text(&header, "provider") && text(&selected, "model") == text(&header, "model") {
+                    if same_model(&selected, &header) {
                         self.live.adopt_held_if(thread, &selected, &route);
                     }
                 }
@@ -691,6 +692,8 @@ impl AgentRouteFollow {
                 pick.insert(key.to_owned(), value.clone());
             }
         }
+        // Stated either way: a route that dropped its pin clears the chat's.
+        pick.insert("account".into(), route.get("account").filter(|v| truthy(Some(v))).cloned().unwrap_or(Value::Null));
         pick
     }
 
@@ -1274,7 +1277,7 @@ mod tests {
         let route = obj(json!({"provider": "openai", "model": "gpt-6", "effort": null, "fast": true, "other": 1}));
         let error = follow.follow("bot", &route).await.unwrap_err();
         assert_eq!(error, PortError::Failed { capability: "agent route".into(), message: "1 chat(s) of bot did not take the route".into() });
-        let pick = "fast,model,provider,sessionOnly \"gpt-6\"";
+        let pick = "account,fast,model,provider,sessionOnly \"gpt-6\"";
         assert_eq!(calls.all(), [format!("home {pick} defer=true"), format!("room {pick} defer=true")]);
         assert!(follow.follow("nobody", &route).await.is_ok());
         assert!(follow.follow("bot", &obj(json!({"provider": "openai"}))).await.is_ok());

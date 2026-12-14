@@ -326,6 +326,19 @@ impl AgentTurns {
     fn preset_of(&self, header: &Header) -> Option<&AgentPreset> {
         self.agents.preset_of_route(header.get("provider").and_then(Value::as_str).unwrap_or_default())
     }
+
+    /// The refusal the turn path acts on (see `OutsideAgents::refusal`), with the preset it names.
+    fn standing_refusal(&self, header: &Header) -> Option<(&AgentPreset, Refusal)> {
+        let preset = self.preset_of(header)?;
+        let model = header.get("model").and_then(Value::as_str).unwrap_or(mixdog_acp::agents::DEFAULT_MODEL);
+        if self.agents.refuses_model(preset, model).is_some() {
+            return None;
+        }
+        match self.agents.selectable(preset) {
+            Err(refusal) if refusal != Refusal::NotReady(Readiness::Checking) => Some((preset, refusal)),
+            _ => None,
+        }
+    }
 }
 
 struct Held(History);
@@ -438,12 +451,20 @@ pub struct SessionAgents {
 }
 
 impl mixdog_core_session::session::purge::SessionAgentProcesses for SessionAgents {
+    fn has_running(&self, session_id: &str) -> bool {
+        self.agents.running(&ThreadId::from(session_id)).is_some()
+    }
+
     fn release(&self, session_id: &str) {
         self.agents.release(&ThreadId::from(session_id));
     }
 
     fn release_idle(&self, session_id: &str) {
         self.agents.release_idle(&ThreadId::from(session_id));
+    }
+
+    fn release_idle_loaded(&self, session_id: &str) -> bool {
+        self.agents.release_idle_loaded(&ThreadId::from(session_id))
     }
 
     fn unloaded(&self, session_id: &str) {
@@ -500,27 +521,11 @@ impl OutsideAgents for AgentTurns {
     /// another preset of the agent, whatever this preset's state: its own turn refuses it naming that preset, and it does
     /// not hop to a fallback provider as a route on an agent that cannot run does.
     fn refusal(&self, header: &Header) -> Option<String> {
-        let preset = self.preset_of(header)?;
-        let model = header.get("model").and_then(Value::as_str).unwrap_or(mixdog_acp::agents::DEFAULT_MODEL);
-        if self.agents.refuses_model(preset, model).is_some() {
-            return None;
-        }
-        match self.agents.selectable(preset) {
-            Err(refusal) if refusal != Refusal::NotReady(Readiness::Checking) => Some(refusal.message(preset)),
-            _ => None,
-        }
+        self.standing_refusal(header).map(|(preset, refusal)| refusal.message(preset))
     }
 
     fn refusal_notice(&self, header: &Header) -> Option<mixdog_agent::env::NoticePayload> {
-        let preset = self.preset_of(header)?;
-        let model = header.get("model").and_then(Value::as_str).unwrap_or(mixdog_acp::agents::DEFAULT_MODEL);
-        if self.agents.refuses_model(preset, model).is_some() {
-            return None;
-        }
-        match self.agents.selectable(preset) {
-            Err(refusal) if refusal != Refusal::NotReady(Readiness::Checking) => Some(refusal.notice(preset)),
-            _ => None,
-        }
+        self.standing_refusal(header).map(|(preset, refusal)| refusal.notice(preset))
     }
 
     async fn checked(&self, header: &Header) -> Option<Result<(), (String, mixdog_agent::env::NoticePayload)>> {
@@ -617,37 +622,54 @@ impl KeptRefusals {
     pub fn in_data_dir(data_dir: &std::path::Path, lane: mixdog_rt::DurabilityIo) -> Self {
         Self { file: data_dir.join("acp-agent-refusals.json"), windows: data_dir.join("acp-agent-windows.json"), lane }
     }
+
+    /// The JSON kept in `file`; `None` when there is none or it cannot be read (`what` names it in the warning).
+    async fn read_kept(&self, file: &std::path::Path, what: &str) -> Option<Value> {
+        let file = file.to_path_buf();
+        let read =
+            on_lane_wait(self.lane, &CancellationToken::new(), move |lane| mixdog_statefile::read_json(lane, &file, None, &mixdog_statefile::Opts::default()))
+                .await;
+        match read {
+            Ok(Ok(kept)) => kept,
+            Ok(Err(error)) => {
+                tracing::warn!("[acp] {what} could not be read: {error}");
+                None
+            }
+            Err(error) => {
+                tracing::warn!("[acp] {what} could not be read: {error}");
+                None
+            }
+        }
+    }
+
+    /// Writes `value` to `file` (`what` names it in the warning when it cannot be kept).
+    async fn write_kept(&self, file: &std::path::Path, value: Value, what: &str) {
+        let file = file.to_path_buf();
+        let kept = on_lane_wait(self.lane, &CancellationToken::new(), move |lane| {
+            mixdog_statefile::write_json(lane, &file, &value, &mixdog_statefile::Opts::default()).map(drop)
+        })
+        .await;
+        match kept {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!("[acp] {what} could not be kept: {error}"),
+            Err(error) => tracing::warn!("[acp] {what} could not be kept: {error}"),
+        }
+    }
 }
 
 #[async_trait]
 impl mixdog_acp::agents::Refusals for KeptRefusals {
     async fn read(&self) -> HashMap<String, String> {
-        let file = self.file.clone();
-        let read =
-            on_lane_wait(self.lane, &CancellationToken::new(), move |lane| mixdog_statefile::read_json(lane, &file, None, &mixdog_statefile::Opts::default()))
-                .await;
-        match read {
-            Ok(Ok(Some(Value::Object(kept)))) => kept.into_iter().filter_map(|(agent, said)| Some((agent, said.as_str()?.to_owned()))).collect(),
-            Ok(Ok(_)) => HashMap::new(),
-            Ok(Err(error)) => {
-                tracing::warn!("[acp] the agents' kept account refusals could not be read: {error}");
-                HashMap::new()
-            }
-            Err(error) => {
-                tracing::warn!("[acp] the agents' kept account refusals could not be read: {error}");
-                HashMap::new()
-            }
+        match self.read_kept(&self.file, "the agents' kept account refusals").await {
+            Some(Value::Object(kept)) => kept.into_iter().filter_map(|(agent, said)| Some((agent, said.as_str()?.to_owned()))).collect(),
+            _ => HashMap::new(),
         }
     }
 
     async fn read_windows(&self) -> mixdog_acp::agents::Windows {
-        let file = self.windows.clone();
-        let read =
-            on_lane_wait(self.lane, &CancellationToken::new(), move |lane| mixdog_statefile::read_json(lane, &file, None, &mixdog_statefile::Opts::default()))
-                .await;
-        match read {
+        match self.read_kept(&self.windows, "the agents' kept context windows").await {
             // An agent's entry that is no map of models (the form that kept one size for the agent) is dropped.
-            Ok(Ok(Some(Value::Object(kept)))) => kept
+            Some(Value::Object(kept)) => kept
                 .into_iter()
                 .filter_map(|(agent, models)| {
                     let models: HashMap<String, u64> =
@@ -655,49 +677,23 @@ impl mixdog_acp::agents::Refusals for KeptRefusals {
                     Some((agent, models))
                 })
                 .collect(),
-            Ok(Ok(_)) => Default::default(),
-            Ok(Err(error)) => {
-                tracing::warn!("[acp] the agents' kept context windows could not be read: {error}");
-                Default::default()
-            }
-            Err(error) => {
-                tracing::warn!("[acp] the agents' kept context windows could not be read: {error}");
-                Default::default()
-            }
+            _ => Default::default(),
         }
     }
 
     async fn keep_windows(&self, windows: mixdog_acp::agents::Windows) {
-        let file = self.windows.clone();
         let value = Value::Object(
             windows
                 .into_iter()
                 .map(|(agent, models)| (agent, Value::Object(models.into_iter().map(|(model, size)| (model, Value::from(size))).collect())))
                 .collect(),
         );
-        let kept = on_lane_wait(self.lane, &CancellationToken::new(), move |lane| {
-            mixdog_statefile::write_json(lane, &file, &value, &mixdog_statefile::Opts::default()).map(drop)
-        })
-        .await;
-        match kept {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!("[acp] an agent's context window could not be kept: {error}"),
-            Err(error) => tracing::warn!("[acp] an agent's context window could not be kept: {error}"),
-        }
+        self.write_kept(&self.windows, value, "an agent's context window").await;
     }
 
     async fn keep(&self, refusals: HashMap<String, String>) {
-        let file = self.file.clone();
         let value = Value::Object(refusals.into_iter().map(|(agent, said)| (agent, Value::String(said))).collect());
-        let kept = on_lane_wait(self.lane, &CancellationToken::new(), move |lane| {
-            mixdog_statefile::write_json(lane, &file, &value, &mixdog_statefile::Opts::default()).map(drop)
-        })
-        .await;
-        match kept {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!("[acp] an agent's account refusal could not be kept: {error}"),
-            Err(error) => tracing::warn!("[acp] an agent's account refusal could not be kept: {error}"),
-        }
+        self.write_kept(&self.file, value, "an agent's account refusal").await;
     }
 }
 
@@ -976,9 +972,7 @@ impl mixdog_acp::registry::RegistryFetcher for RegistryDownloads {
         }
         self.write(archive, held, first, unpacking.clone()).await?;
         let digest: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
-        if digest != build.sha256 {
-            return Err(format!("the archive's SHA-256 is {digest}, not the registry's {}", build.sha256));
-        }
+        mixdog_acp::registry::check_digest(build, &digest)?;
         let (archive, into) = (archive.to_path_buf(), into.to_path_buf());
         let programs: Vec<String> = std::iter::once(&build.cmd).chain(&build.helpers).cloned().collect();
         let from = build.archive.clone();
@@ -1044,7 +1038,14 @@ impl mixdog_services::media::AcpImageBackend for AcpImageAdapter {
         };
         let reply = self.0.generate(mapped, cancel).await.map_err(|error| {
             let code = error.code().to_owned();
-            mixdog_services::media::MediaFailure { message: error.message, code: Some(code), usage: error.usage.map(Box::new), resets_at: None, refusal: None }
+            mixdog_services::media::MediaFailure {
+                message: error.message,
+                code: Some(code),
+                usage: error.usage.map(Box::new),
+                resets_at: None,
+                refusal: None,
+                wait: None,
+            }
         })?;
         Ok(mixdog_services::media::AcpImageReply { bytes: reply.bytes, mime: reply.mime, revised_prompt: reply.revised_prompt, usage: reply.usage })
     }
@@ -1074,6 +1075,26 @@ mod tests {
 
     fn shipped(id: &str) -> AgentPreset {
         builtin_presets().into_iter().find(|preset| preset.id == id).expect("a shipped preset")
+    }
+
+    /// The agents of `presets` over the data folder `dir`, whose processes never start, switched on while `enabled`.
+    fn test_agents(dir: &std::path::Path, presets: Vec<AgentPreset>, enabled: impl Fn() -> bool + Send + Sync + 'static) -> Arc<Agents> {
+        Agents::new(AgentsParts {
+            refusals: Arc::new(KeptRefusals::in_data_dir(dir, mixdog_rt::testing::tokens().durability_io)),
+            presets,
+            processes: Arc::new(NeverStarts),
+            files: Arc::new(NoFiles),
+            fit: mixdog_acp::mcp::in_process_fit(),
+            enabled: Arc::new(enabled),
+            changed: Arc::new(|| {}),
+            probe_cwd: dir.to_path_buf(),
+            definitions: dir.join("acp-agents"),
+            data_dir: dir.join("acp-agents"),
+            temp_dir: dir.join("acp-tmp"),
+            env: Arc::new(|_: &str| None),
+            mcp_bridge: None,
+            registry: None,
+        })
     }
 
     /// Starts no process: each one asked for is still starting, so an agent's check never ends.
@@ -1129,24 +1150,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("a data folder");
         let preset = shipped("antigravity-cli");
         let enabled = Arc::new(AtomicBool::new(true));
-        let agents = Agents::new(AgentsParts {
-            refusals: Arc::new(KeptRefusals::in_data_dir(dir.path(), mixdog_rt::testing::tokens().durability_io)),
-            presets: vec![preset.clone()],
-            processes: Arc::new(NeverStarts),
-            files: Arc::new(NoFiles),
-            fit: mixdog_acp::mcp::in_process_fit(),
-            enabled: {
-                let enabled = enabled.clone();
-                Arc::new(move || enabled.load(Ordering::SeqCst))
-            },
-            changed: Arc::new(|| {}),
-            probe_cwd: dir.path().to_path_buf(),
-            definitions: dir.path().join("acp-agents"),
-            data_dir: dir.path().join("acp-agents"),
-            temp_dir: dir.path().join("acp-tmp"),
-            env: Arc::new(|_: &str| None),
-            mcp_bridge: None,
-            registry: None,
+        let agents = test_agents(dir.path(), vec![preset.clone()], {
+            let enabled = enabled.clone();
+            move || enabled.load(Ordering::SeqCst)
         });
         let admission = AgentAdmission(agents.clone());
 
@@ -1319,6 +1325,53 @@ mod tests {
         }
     }
 
+    /// An archive whose SHA-256 is not the one its build names is refused before anything of it is unpacked, the refusal
+    /// naming both digests.
+    #[tokio::test]
+    async fn a_build_archive_with_another_digest_is_refused_before_it_is_unpacked() {
+        use sha2::Digest;
+        let zip = stored_zip(&[("agy_acp_server.exe", b"server")]);
+        let actual: String = sha2::Sha256::digest(&zip).iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", zip.len()).into_bytes();
+        answer.extend(zip);
+        let (port, served, _) = answering(answer).await;
+        let dir = tempfile::tempdir().expect("a folder");
+        let archive = format!("http://127.0.0.1:{port}/agy-acp-server.zip");
+        let expected = "ab".repeat(32);
+        let into = dir.path().join("build");
+        let refused =
+            local_downloads(STALL_TIMEOUT).unpack(&build_at(archive.clone(), expected.clone(), &[]), &dir.path().join("archive"), &into, unpacking()).await;
+        assert_eq!(refused, Err(format!("the archive {archive} was refused: its SHA-256 is {actual}, not the expected {expected}")));
+        #[allow(clippy::disallowed_methods, reason = "a test looks at what was unpacked")]
+        let unpacked = into.exists();
+        assert!(!unpacked, "nothing of a refused archive is unpacked");
+        served.await.expect("the server");
+    }
+
+    /// A download whose body ends short, before the length its answer named or with none named, unpacks nothing.
+    #[tokio::test]
+    async fn a_build_download_cut_short_unpacks_nothing() {
+        use sha2::Digest;
+        let zip = stored_zip(&[("agy_acp_server.exe", b"server")]);
+        let sha256: String = sha2::Sha256::digest(&zip).iter().map(|byte| format!("{byte:02x}")).collect();
+        let half = &zip[..zip.len() / 2];
+        let dir = tempfile::tempdir().expect("a folder");
+        for (case, head) in [
+            ("named", format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", zip.len())),
+            ("unnamed", "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_owned()),
+        ] {
+            let (port, served, _) = answering([head.as_bytes(), half].concat()).await;
+            let into = dir.path().join(case);
+            let build = build_at(format!("http://127.0.0.1:{port}/agy-acp-server.zip"), sha256.clone(), &[]);
+            let cut = local_downloads(STALL_TIMEOUT).unpack(&build, &dir.path().join(format!("{case}.zip")), &into, unpacking()).await;
+            assert!(cut.is_err(), "{case}: {cut:?}");
+            #[allow(clippy::disallowed_methods, reason = "a test looks at what was unpacked")]
+            let unpacked = into.exists();
+            assert!(!unpacked, "{case}: nothing of a download cut short is unpacked");
+            served.await.expect("the server");
+        }
+    }
+
     /// A route on a model another preset of the agent runs (a saved route, or `mixdog exec --provider acp-antigravity
     /// --model claude-…`) is no refusal of the agent's state, whatever that state is: the turn path would hop such a route
     /// to its fallback provider, or tell the user to install or sign in. The agent's own turn refuses it, naming the preset
@@ -1326,22 +1379,7 @@ mod tests {
     #[tokio::test]
     async fn a_route_on_a_model_of_the_other_preset_is_refused_by_its_turn_before_the_agents_state() {
         let dir = tempfile::tempdir().expect("a data folder");
-        let agents = Agents::new(AgentsParts {
-            refusals: Arc::new(KeptRefusals::in_data_dir(dir.path(), mixdog_rt::testing::tokens().durability_io)),
-            presets: builtin_presets(),
-            processes: Arc::new(NeverStarts),
-            files: Arc::new(NoFiles),
-            fit: mixdog_acp::mcp::in_process_fit(),
-            enabled: Arc::new(|| false),
-            changed: Arc::new(|| {}),
-            probe_cwd: dir.path().to_path_buf(),
-            definitions: dir.path().join("acp-agents"),
-            data_dir: dir.path().join("acp-agents"),
-            temp_dir: dir.path().join("acp-tmp"),
-            env: Arc::new(|_: &str| None),
-            mcp_bridge: None,
-            registry: None,
-        });
+        let agents = test_agents(dir.path(), builtin_presets(), || false);
         let turns = AgentTurns {
             agents: agents.clone(),
             now_ms: Arc::new(|| 0_i64),
@@ -1774,22 +1812,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let enabled = Arc::new(AtomicBool::new(false));
         let enabled_flag = enabled.clone();
-        let agents = Agents::new(AgentsParts {
-            refusals: Arc::new(KeptRefusals::in_data_dir(dir.path(), mixdog_rt::testing::tokens().durability_io)),
-            presets: vec![shipped("antigravity")],
-            processes: Arc::new(NeverStarts),
-            files: Arc::new(NoFiles),
-            fit: mixdog_acp::mcp::in_process_fit(),
-            enabled: Arc::new(move || enabled_flag.load(Ordering::SeqCst)),
-            changed: Arc::new(|| {}),
-            probe_cwd: dir.path().to_path_buf(),
-            definitions: dir.path().join("defs"),
-            data_dir: dir.path().join("acp"),
-            temp_dir: dir.path().join("acp-tmp"),
-            env: Arc::new(|_| None),
-            mcp_bridge: None,
-            registry: None,
-        });
+        let agents = test_agents(dir.path(), vec![shipped("antigravity")], move || enabled_flag.load(Ordering::SeqCst));
         let adapter = AcpImageAdapter(mixdog_acp::image::AgentImageGen::new(agents));
 
         assert!(!adapter.authenticated("acp-antigravity").await);

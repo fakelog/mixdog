@@ -27,8 +27,7 @@ use super::jobs::label_of;
 use super::wake::WakeReason;
 use crate::orch::util::spec_from_def;
 
-const WAIT_DEFAULT_MS: u64 = 300_000;
-const WAIT_DEFAULT_AGENT_MS: u64 = 240_000;
+const WAIT_DEFAULT_MS: u64 = 240_000;
 const WAIT_MIN_MS: u64 = 10_000;
 const WAIT_MAX_MS: u64 = 3_600_000;
 
@@ -57,6 +56,7 @@ pub struct AgentTaskView {
 pub enum AgentTaskCancellation {
     Cancelled { operation: String },
     AlreadySettled { status: String },
+    Refused { reason: String },
 }
 
 /// The agent tool's background tasks (Node's `surface: 'agent'` rows of `background-tasks.mjs`), which the `task` tool lists,
@@ -245,8 +245,7 @@ async fn hold_wait(
     settled: impl std::future::Future,
     timeout: Option<f64>,
 ) -> Result<WaitEnd, ToolOutcome> {
-    let default = if ctx.surface == SurfaceKind::Agent { WAIT_DEFAULT_AGENT_MS } else { WAIT_DEFAULT_MS };
-    let ceiling = Duration::from_millis(wait_ceiling_ms(timeout, default));
+    let ceiling = Duration::from_millis(wait_ceiling_ms(timeout, WAIT_DEFAULT_MS));
     // A caller that must have the answer sooner gets it when the ceiling would come then.
     let ceiling = ctx.options.answer_by.map_or(ceiling, |by| ceiling.min(by.saturating_duration_since(std::time::Instant::now())));
     let wait = runtime.config.wake.begin_for_task(&ctx.thread_id, Some(task_id));
@@ -332,6 +331,7 @@ async fn agent_task(
         return match tasks.cancel(&ctx.thread_id, id, "cancelled by task control") {
             Some(AgentTaskCancellation::Cancelled { operation }) => ok(format!("status: completed\ntask_id: {id}\ncancelled: {}/{operation}", tasks.surface())),
             Some(AgentTaskCancellation::AlreadySettled { status }) => unavailable(format!("Error: task already {status}: {id}")),
+            Some(AgentTaskCancellation::Refused { reason }) => unavailable(reason),
             None => not_found(id),
         };
     }

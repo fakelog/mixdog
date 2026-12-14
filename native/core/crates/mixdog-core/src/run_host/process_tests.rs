@@ -305,6 +305,17 @@ async fn instructions_go_after_the_input_from_gpt_6_2_on() {
         assert!(!facts.facts(model).instructions_after_input, "{model}");
     }
 }
+
+/// With no catalog row loaded, only the model the public API documents is known to take persistent reasoning.
+#[tokio::test]
+async fn only_a_model_known_to_take_persistent_reasoning_is_told_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let facts = CatalogOpenAiFacts::new(catalog_with(dir.path(), Vec::new()).await);
+    for (model, known) in [("gpt-6.3-astra", true), ("gpt-6.3-astra-2026-11-20", true), ("gpt-6.2-astra", false), ("gpt-5.4", false)] {
+        assert_eq!(facts.facts(model).persistent_reasoning, known, "{model}");
+    }
+}
+
 #[tokio::test]
 async fn the_always_enable_switch_gives_every_model_adaptive_effort() {
     let dir = tempfile::tempdir().unwrap();
@@ -605,10 +616,10 @@ async fn a_file_another_process_changed_is_reloaded_on_the_next_read() {
 async fn the_hop_phrases_errors_with_present_error_text() {
     let w = world(&[], json!({}), Vec::new()).await;
     let bindings = HopBindings::new(&w.services);
-    let error = ProviderError::new(ErrorKind::RateLimited, DeliveryState::NotSent);
-    let want = mixdog_ai::service::error_text::present_error_text(&(&error).into(), &Default::default());
-    assert_eq!((bindings.errors)(&error), want);
-    assert!(!want.is_empty());
+    let mut error = ProviderError::new(ErrorKind::RateLimited, DeliveryState::NotSent);
+    assert_eq!((bindings.errors)(&error), "Provider is rate-limited.", "a message-less failure is phrased from its kind");
+    error.retry_after = Some(std::time::Duration::from_secs(30));
+    assert_eq!((bindings.errors)(&error), "Provider is rate-limited (retry in 30s).");
 }
 #[tokio::test]
 async fn the_hop_wires_a_route_as_the_turn_start_does() {

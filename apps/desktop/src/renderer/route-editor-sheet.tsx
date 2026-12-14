@@ -6,10 +6,11 @@ import { commitImmediateOverlay, useImmediateOverlayClickGuard } from './immedia
 import { usePhoneSurfaceMarked } from './mobile-surface';
 import type { RouteSpeed } from './model-route-utils';
 import { PhoneSheetHead } from './phone-sheet';
-import { DAYBREAK_PARAMETER_ID, formatContextWindow, ModelRouteLabel } from './provider-display';
+import { DAYBREAK_PARAMETER_ID, ModelRouteLabel } from './provider-display';
 import { RouteDaybreakToggle } from './route-editor-auto-effort';
 import { type RoutePanelBox, type RouteSheetPane, routePanelStyle } from './route-editor-logic';
 import {
+  contextWindowSize,
   modelParameterLabel,
   modelParameterValueLabel,
   moveRouteFocus,
@@ -221,6 +222,7 @@ export function RouteSheetRows({
   rows,
   triggerModel,
   effortLabel,
+  persistentEffort = false,
   contextTokens,
   parameterRows,
   modelParameters,
@@ -229,16 +231,21 @@ export function RouteSheetRows({
   daybreakRow,
   daybreakOn,
   tuningDisabled,
+  accountChoice,
   sessionChoices,
   plainItem,
   onChangeModelParameter,
 }: {
+  /** The route's account pin, a row among the model's own settings. */
+  accountChoice?: RouteSessionChoice;
   row(id: RouteSheetPane, label: string, value: ReactNode, disabled?: boolean): ReactNode;
   /** A row without a pane among the pane rows (useSubmenu `item`). */
   plainItem: SubmenuItemProps;
   rows: RouteSheetPane[];
   triggerModel: string;
   effortLabel: string;
+  /** The effort is Persistent: its label shows in the Persistent tone. */
+  persistentEffort?: boolean;
   contextTokens: number;
   parameterRows: NonNullable<DesktopModelOption['modelParameterOptions']>;
   modelParameters: Record<string, string>;
@@ -254,9 +261,18 @@ export function RouteSheetRows({
     <div className="route-sheet-rows" key="rows">
       {row('model', t('Model'), triggerModel)}
       {rows.includes('effort') &&
-        row('effort', t('Reasoning effort'), effortLabel || t('Reasoning effort'), tuningDisabled)}
-      {rows.includes('context') &&
-        row('context', t('Context'), formatContextWindow(contextTokens).replace(/ Context$/, ''), tuningDisabled)}
+        row(
+          'effort',
+          t('Reasoning effort'),
+          // The row's value column has no room for the ∞ beside the name at the sheet's narrowest width.
+          persistentEffort ? (
+            <span className="persistent-label">{effortLabel}</span>
+          ) : (
+            effortLabel || t('Reasoning effort')
+          ),
+          tuningDisabled
+        )}
+      {rows.includes('context') && row('context', t('Context'), contextWindowSize(contextTokens), tuningDisabled)}
       {parameterRows.map((parameter) =>
         row(
           `parameter:${parameter.id}`,
@@ -275,6 +291,16 @@ export function RouteSheetRows({
           onChange={(enabled) => onChangeModelParameter?.(DAYBREAK_PARAMETER_ID, enabled ? 'on' : 'off')}
         />
       )}
+      {accountChoice &&
+        row(
+          `session:${accountChoice.id}`,
+          accountChoice.label,
+          <span className="route-sheet-account">
+            {accountChoice.problem && <i className="route-account-dot" role="img" aria-label={accountChoice.problem} />}
+            {accountChoice.valueLabel}
+          </span>,
+          accountChoice.disabled
+        )}
       {sessionChoices.length > 0 && <hr className="route-sheet-separator" />}
       {sessionChoices.map((choice) =>
         row(

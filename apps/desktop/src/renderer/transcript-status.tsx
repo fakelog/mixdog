@@ -21,9 +21,11 @@ import { cachedAutoEffortCapable, useAutoEffortShown } from './auto-effort-store
 import { cachedModelCatalogRevision, cachedModelRow, subscribeCachedModelCatalog } from './model-catalog-cache';
 import { useAgentRoute } from './acp-agent-status';
 import { subscribeUiLanguage, t, uiFormatLocale } from './i18n';
+import { isPersistentEffort, PersistentGlyph } from './persistent-effort';
 import { modelDisplayName, modelRouteDisplayParts } from './provider-display';
 import { uiCurrency } from './ui-format';
 import { useClock } from './use-clock';
+import { loopWaitingOf, useLiveLoopStart, useTurnLoopEnd } from './turn-loop';
 import { lockDecorativeLoops } from './decorative-motion-sync';
 import { liveAgentRows } from './agent-activity-model';
 import { onSessionPreviewsDeleted } from './image-preview-store';
@@ -689,7 +691,7 @@ function thinkingPartsLabel(
   language: Parameters<typeof thinkingEffortLabel>[1]
 ): string {
   if (!parts) return '';
-  if (parts.kind === 'thought') return t('Thought for {{seconds}}s', { seconds: parts.seconds });
+  if (parts.kind === 'thought') return t('Thought for {{time}}', { time: formatElapsed(parts.seconds * 1_000) });
   // The effort word is an untranslated name, spelled like the model chip's.
   const effortWord = modelRouteDisplayParts('', parts.effort).effort;
   return thinkingEffortLabel(effortWord, language);
@@ -723,9 +725,7 @@ function approvalPausedMs(
  *  holds for the mount so a later frame never cuts a running entrance. */
 function useActivityEntrance(liveKey: string, startedAt: number): boolean {
   const mountedAt = useRef(Date.now());
-  useLayoutEffect(() => {
-    if (liveKey) liveActivityTurns.add(liveKey);
-  }, [liveKey]);
+  useLayoutEffect(() => (liveKey ? mountLiveActivityTurn(liveKey) : undefined), [liveKey]);
   const enterRef = useRef(false);
   if (
     !enterRef.current &&
@@ -941,6 +941,9 @@ export function LiveActivity({
     activityStartedAt,
     submitStartedAt,
   });
+  // A turn of a loop still open (an agent's report, a message while the work runs) counts from the loop's first turn.
+  const loopStartedAt = useLiveLoopStart();
+  const countedFrom = startedAt > 0 && loopStartedAt > 0 && loopStartedAt < startedAt ? loopStartedAt : startedAt;
   const liveKey = liveSessionId && turnKey ? liveTurnKey(liveSessionId, turnKey) : '';
   const animateEnter = useActivityEntrance(liveKey, startedAt);
   // The phase the activity names; '' when it publishes none (between two
@@ -1033,7 +1036,7 @@ export function LiveActivity({
     language,
   });
   const pausedMs = approvalPausedMs(pauseRef.current, startedAt, Boolean(snapshot.toolApproval), nowMs);
-  const elapsedMs = startedAt ? Math.max(0, nowMs - startedAt - pausedMs) : 0;
+  const elapsedMs = startedAt ? Math.max(0, nowMs - countedFrom - pausedMs) : 0;
   const { line: activityMeta, quietParts } = liveActivityMeta({
     activity,
     snapshot,
@@ -1044,15 +1047,23 @@ export function LiveActivity({
     language,
   });
   const reasoning = publicThinkingSummary(snapshot.thinking);
+  // The same effort the meta reads: Auto never resolves to Persistent, so a judged turn is not one.
+  const persistentTurn = isPersistentEffort(String(snapshot.turnEffort || (autoShown ? '' : snapshot.effort) || ''));
   return (
-    <div className="live-activity" data-mode={mode}>
+    <div className="live-activity" data-mode={mode} data-persistent={persistentTurn ? '' : undefined}>
       <div
         className="live-activity-status"
         role="status"
         aria-live="polite"
         data-animate={animateEnter ? 'true' : undefined}
       >
-        <LiveActivityIcon gradientId={logoGradientId} />
+        {persistentTurn ? (
+          <span className="live-activity-icon live-activity-persistent" aria-hidden="true" ref={lockDecorativeLoops}>
+            <PersistentGlyph trace />
+          </span>
+        ) : (
+          <LiveActivityIcon gradientId={logoGradientId} />
+        )}
         <TextShimmer text={verb} />
         {activityMeta ? <span className="live-activity-meta">{activityMeta}</span> : null}
         {quietParts ? <QuietCue parts={quietParts} sessionId={liveSessionId} className="live-activity-quiet" /> : null}
@@ -1112,20 +1123,39 @@ function translateStatusDetail(detail: unknown): string {
   return localizedTurnFailureReason(text);
 }
 
+/** Turns a live band was shown for, oldest first: the ENTERED_ACTIVITY_TURN_LIMIT most recent are kept, and every
+ *  turn whose band is mounted now. */
 const liveActivityTurns = new Set<string>();
+const mountedLiveTurns = new Map<string, number>();
+/** Turns whose completion was shown, oldest first; the ENTERED_ACTIVITY_TURN_LIMIT most recent are kept. */
 const completedActivityTurns = new Set<string>();
 /** Turns whose live band already played its entrance in this view, oldest
  *  first; the ENTERED_ACTIVITY_TURN_LIMIT most recently rendered are kept. */
 const enteredActivityTurns = new Set<string>();
 export const ENTERED_ACTIVITY_TURN_LIMIT = 128;
 
-function markActivityTurnEntered(key: string): void {
-  enteredActivityTurns.delete(key);
-  enteredActivityTurns.add(key);
-  for (const oldest of enteredActivityTurns) {
-    if (enteredActivityTurns.size <= ENTERED_ACTIVITY_TURN_LIMIT) break;
-    enteredActivityTurns.delete(oldest);
+function rememberActivityTurn(turns: Set<string>, key: string, kept?: (key: string) => boolean): void {
+  turns.delete(key);
+  turns.add(key);
+  for (const oldest of turns) {
+    if (turns.size <= ENTERED_ACTIVITY_TURN_LIMIT) break;
+    if (!kept?.(oldest)) turns.delete(oldest);
   }
+}
+
+function markActivityTurnEntered(key: string): void {
+  rememberActivityTurn(enteredActivityTurns, key);
+}
+
+/** A mounted band's turn is live until its completion shows; returns the unmount. */
+function mountLiveActivityTurn(key: string): () => void {
+  mountedLiveTurns.set(key, (mountedLiveTurns.get(key) ?? 0) + 1);
+  rememberActivityTurn(liveActivityTurns, key, (turn) => mountedLiveTurns.has(turn));
+  return () => {
+    const count = (mountedLiveTurns.get(key) ?? 1) - 1;
+    if (count > 0) mountedLiveTurns.set(key, count);
+    else mountedLiveTurns.delete(key);
+  };
 }
 const liveTurnKey = (sessionId: string, turnKey: string) => `${sessionId}\0${turnKey}`;
 
@@ -1329,17 +1359,30 @@ export function CompletionStatus({
   const [animateComplete] = useState(() => animate && !completedActivityTurns.has(activityKey));
   useLayoutEffect(() => {
     if (!activityKey) return;
-    completedActivityTurns.add(activityKey);
+    rememberActivityTurn(completedActivityTurns, activityKey);
     liveActivityTurns.delete(activityKey);
   }, [activityKey]);
+  const loop = useTurnLoopEnd(item);
+  const waitingOn = loopWaitingOf(loop, backgroundWork);
+  const waiting = Boolean(waitingOn);
+  // A loop still waiting counts from its first turn's start, with no end yet; the clock only draws it again.
+  useClock(waiting && Boolean(loop));
   const tone = completionTone(item);
   const label = String(item.label || item.status || '');
   const divider = item.kind === 'statusdone' ? sessionChangeDivider(item) : null;
   if (divider) return divider;
   if (tone === 'failed' || tone === 'interrupted') return stoppedStatus(item, tone, label);
   if (tone === 'compaction') return compactionDivider(item, label);
-  const completionLabel = completedLabel(item, label);
-  if (backgroundWork && backgroundWork.shell + backgroundWork.agent > 0) {
+  // A later turn of the same loop goes on with its work: this end finished none of it.
+  if (loop?.continues) return null;
+  // The loop's end once its closing row is held: a loop that closed between turns settled after this end.
+  const endedAt = loop?.settledAt || Number(item.at) || 0;
+  const completionLabel =
+    loop && (loop.spans || endedAt > (Number(item.at) || 0)) && endedAt > loop.startedAt
+      ? t('Work complete in {{elapsed}}', { elapsed: formatElapsed(endedAt - loop.startedAt) })
+      : completedLabel(item, label);
+  if (waitingOn) {
+    const loopElapsed = loop ? formatElapsed(Date.now() - loop.startedAt) : '';
     return (
       <div className="turn-status complete waiting" role="status">
         <span className="turn-status-dots" aria-hidden="true">
@@ -1347,7 +1390,8 @@ export function CompletionStatus({
           <span />
           <span />
         </span>
-        <span>{backgroundWaitingLabel(backgroundWork)}</span>
+        <span>{backgroundWaitingLabel(waitingOn)}</span>
+        {loopElapsed && <small>{loopElapsed}</small>}
       </div>
     );
   }

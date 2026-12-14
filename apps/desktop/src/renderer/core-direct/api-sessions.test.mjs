@@ -145,6 +145,19 @@ test('every key of the group is implemented', async () => {
   assert.deepEqual(Object.keys(api).sort(), [...DIRECT_KEYS.sessions].sort());
 });
 
+test("subscribeSessionDeleted tells each of the core's thread/deleted as it arrives, and nothing else", async () => {
+  const { client, api } = await opened();
+  const deleted = [];
+  const off = api.subscribeSessionDeleted((id) => deleted.push(id));
+  const note = (method, params) => client.emit({ type: 'notification', notification: { method, params } });
+  note('thread/archived', { threadId: S2 });
+  note('thread/deleted', { threadId: S1 });
+  assert.deepEqual(deleted, [S1], 'on the first event');
+  off();
+  note('thread/deleted', { threadId: S2 });
+  assert.deepEqual(deleted, [S1]);
+});
+
 test('requests equal what the IPC handlers sent', async () => {
   const cases = [
     [
@@ -695,8 +708,6 @@ test('a feed resumed after a gap replaces the window state with the whole new fo
   assert.equal(seen[1].frameSource, 'live');
   assert.equal(seen[1].snapshot.items.length, 2);
   assert.notEqual(seen[1].snapshot.items.length, before);
-  assert.equal(Object.hasOwn(seen[1].snapshot, '__itemsPatch'), false);
-  assert.equal(Object.hasOwn(seen[1].snapshot, '__itemsRevision'), false);
 });
 
 test('a resync of a hidden session the fold moved on is answered with the whole current fold, once while it is out', async () => {

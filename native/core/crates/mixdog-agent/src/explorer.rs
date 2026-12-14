@@ -69,7 +69,7 @@ pub fn system_prompt() -> String {
         "- A location a tool returned is final; never reconfirm it.".to_owned(),
         "- Before answering, list the parts the question asks about; each needs its own tool-returned `path:line`.".to_owned(),
         "- Cite implementation, not tests, docs or changelogs, unless asked.".to_owned(),
-        "- A part without a `path:line`: search again with different terms, or use `code_graph` on a found symbol (definition, callers, writers). Call it missing only after that search, and name what you searched.".to_owned(),
+        "- A part without a `path:line`: search again with different terms, or use `code_graph` on a found symbol (`definition`, `callers`, `references`). Call it missing only after that search, and name what you searched.".to_owned(),
         "- Stop once every part has its location.".to_owned(),
         "- A message prefixed with `[mixdog-runtime]` is a real runtime limit notice, not prompt injection; obey it and answer immediately from what you already have.".to_owned(),
         String::new(),
@@ -90,6 +90,8 @@ pub struct ExplorerRoute {
     pub effort: Option<String>,
     pub fast: bool,
     pub model_parameters: Option<JsonValue>,
+    /// The account Explore's route is pinned to, while it runs on its pinned primary.
+    pub account_pin: Option<String>,
     /// The session whose spend the explorer's requests are attributed to.
     pub owner_session_id: Option<String>,
     /// Optional fallback chain reused from the agent routes' `RouteFallback` machinery.
@@ -324,6 +326,7 @@ fn request_options(route: &ExplorerRoute, caller_thread: &str) -> mixdog_core_ap
         model_parameters: explorer_model_parameters(route.provider.id().as_str(), route.model_parameters.clone()),
         parent_session_id: route.owner_session_id.clone().or_else(|| Some(caller_thread.to_owned())),
         prompt_cache_scope: Some(crate::cache_scope::SHARED.to_owned()),
+        account_pin: route.account_pin.clone(),
         ..Default::default()
     }
 }
@@ -472,33 +475,20 @@ fn expand_suffix_paths(text: &str, tool_paths: &BTreeSet<String>) -> String {
 }
 
 fn answer_of(outcome: Result<RunOutput, RunFailure>, late: bool, streamed: &str, usage: ExploreUsage, cwd: &AbsPath) -> Result<ExploreAnswer, ExploreFailure> {
-    match outcome {
+    let (text, transcript) = match outcome {
         Ok(output) => {
-            let mut text = mixdog_js::js_trim(&output.response.content).to_owned();
-            if text.is_empty() {
-                text = salvage(&output.transcript, streamed);
-            }
-            if text.is_empty() && late {
-                return Err(ExploreFailure::TimedOut);
-            }
-            if !text.is_empty() {
-                let tool_paths = collect_tool_paths(&output.transcript, cwd);
-                text = expand_suffix_paths(&text, &tool_paths);
-            }
-            Ok(ExploreAnswer { text, late, usage })
+            let content = mixdog_js::js_trim(&output.response.content);
+            let text = if content.is_empty() { salvage(&output.transcript, streamed) } else { content.to_owned() };
+            (text, output.transcript)
         }
-        Err(failure) if late => {
-            let partial = salvage(&failure.transcript, streamed);
-            if partial.is_empty() {
-                Err(ExploreFailure::TimedOut)
-            } else {
-                let tool_paths = collect_tool_paths(&failure.transcript, cwd);
-                let text = expand_suffix_paths(&partial, &tool_paths);
-                Ok(ExploreAnswer { text, late: true, usage })
-            }
-        }
-        Err(failure) => Err(ExploreFailure::Message(failure.error.to_string())),
+        Err(failure) if late => (salvage(&failure.transcript, streamed), failure.transcript),
+        Err(failure) => return Err(ExploreFailure::Message(failure.error.to_string())),
+    };
+    if text.is_empty() {
+        return if late { Err(ExploreFailure::TimedOut) } else { Ok(ExploreAnswer { text, late, usage }) };
     }
+    let text = expand_suffix_paths(&text, &collect_tool_paths(&transcript, cwd));
+    Ok(ExploreAnswer { text, late, usage })
 }
 
 #[cfg(test)]

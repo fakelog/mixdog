@@ -74,6 +74,10 @@ pub struct Quirks {
     /// closes a prompt the agent answers with no usage. Such a chunk is the turn's failure, not reply text; the same
     /// text anywhere else in a reply is the reply's.
     pub failure_mark: Option<String>,
+    /// Fixed opening of an in-band quota-limit notice the agent sends as a single whole text chunk in place of a prompt
+    /// error (optionally followed by one single-line reset sentence). Held while it is the latest chunk so it is never
+    /// streamed or committed before turn end; any following chunk flushes it as ordinary reply text.
+    pub quota_notice_prefix: Option<String>,
     /// What a failure the agent tells of (a notice, or the error it answers the prompt with) says when the account's
     /// sign-in no longer holds: the agent is signed out.
     pub signed_out_failures: Vec<String>,
@@ -148,6 +152,53 @@ impl Quirks {
         (!said.trim().is_empty() && !said.contains('\n')).then(|| said.to_owned())
     }
 
+    /// What the agent's text chunk `chunk` tells of, where it has the exact whole-chunk form of the agent's in-band
+    /// quota-limit notice (`quota_notice_prefix`, optionally followed by one single-line reset sentence).
+    pub fn quota_notice(&self, chunk: &str) -> Option<String> {
+        let prefix = self.quota_notice_prefix.as_deref()?;
+        let trimmed = chunk.trim();
+        let rest = trimmed.strip_prefix(prefix)?;
+        let valid_tail = rest.is_empty() || (rest.starts_with(" Your limit will reset ") && !rest.contains('\n') && rest.ends_with('.'));
+        valid_tail.then(|| trimmed.to_owned())
+    }
+
+    /// Whether `text`, the agent's text since its last other output, is its quota-limit notice or the start of one: the
+    /// agent may stream the notice in several chunks, so it is held until it is whole or the agent goes on.
+    pub fn may_be_quota_notice(&self, text: &str) -> bool {
+        const RESET: &str = " Your limit will reset ";
+        let Some(prefix) = self.quota_notice_prefix.as_deref() else { return false };
+        let text = text.trim_start();
+        if text.is_empty() {
+            return false;
+        }
+        if prefix.starts_with(text) {
+            return true;
+        }
+        let Some(rest) = text.strip_prefix(prefix) else { return false };
+        let rest = rest.trim_end();
+        rest.is_empty() || RESET.starts_with(rest) || (rest.starts_with(RESET) && !rest.contains('\n'))
+    }
+
+    /// Whether `chunk` has the form of an in-band failure or quota notice that should be held back until the turn ends
+    /// or more output arrives.
+    pub fn may_be_failure_notice(&self, chunk: &str) -> bool {
+        self.failure_notice(chunk).is_some() || self.may_be_quota_notice(chunk)
+    }
+
+    /// Resolves a held trailing chunk when the agent closes its prompt. A `failure_mark` chunk is a failure only when
+    /// the prompt answer carried no usage (a reply may end with a warning line). A verbatim `quota_notice` is the
+    /// server's own quota stop only where the prompt closed as one does: with no usage (the stop at the turn's start)
+    /// or as a `refusal` (the stop mid-turn, `refused`); the same words closing a normal answer are the reply's.
+    pub fn trailing_failure_notice(&self, chunk: &str, has_usage: bool, refused: bool) -> Option<String> {
+        if !has_usage && let Some(said) = self.failure_notice(chunk) {
+            return Some(said);
+        }
+        if has_usage && !refused {
+            return None;
+        }
+        self.quota_notice(chunk)
+    }
+
     /// Actual usable context window cap for `model`, if this preset's server inflates its reported window.
     pub fn context_window_cap(&self, model: &str) -> Option<u64> {
         let lower = model.trim().to_ascii_lowercase();
@@ -162,10 +213,7 @@ impl Quirks {
 
     /// Caps a server-reported context window size by [`Self::context_window_cap`].
     pub fn effective_context_window(&self, model: &str, reported: u64) -> u64 {
-        if reported == 0 {
-            return 0;
-        }
-        self.context_window_cap(model).map_or(reported, |cap| reported.min(cap))
+        self.effective_context_window_for(model, None, reported)
     }
 
     /// Caps a server-reported context window size using the active session model when available, falling back to the
@@ -174,10 +222,7 @@ impl Quirks {
         if reported == 0 {
             return 0;
         }
-        let cap = active_model
-            .and_then(|model| self.context_window_cap(model))
-            .or_else(|| self.context_window_cap(route_model))
-            .or_else(|| route_model.trim().eq_ignore_ascii_case(crate::agents::DEFAULT_MODEL).then_some(self.default_context_window_cap).flatten());
+        let cap = active_model.and_then(|model| self.context_window_cap(model)).or_else(|| self.context_window_cap(route_model));
         cap.map_or(reported, |cap| reported.min(cap))
     }
 }
@@ -249,12 +294,11 @@ pub enum Distribution {
         /// The CLI's own arguments that bring it to its newest version and exit; a current CLI exits 0 unchanged.
         update_args: Option<Vec<String>>,
     },
-    /// A build of the agent `agent_id` of the ACP registry at `index_url`, which Mixdog keeps in a folder of its own
-    /// (`<acp data>/bin/<preset id>/`) and names in that folder's `installed.json` (`{version, cmd, args, sha256}`). One
-    /// on `PATH` is never run.
+    /// A build of an agent of the ACP registry, which Mixdog keeps in a folder of its own (`<acp data>/bin/<preset id>/`)
+    /// and names in that folder's `installed.json` (`{version, cmd, args, sha256}`). One on `PATH` is never run.
     Registry {
-        index_url: String,
-        agent_id: String,
+        /// Where the build to install comes from: the registry's newest, or one version held.
+        source: BuildSource,
         /// The hosts a build's archive may come from, every redirect of its download included.
         allowed_archive_hosts: Vec<String>,
         /// The programs beside the build's own that it starts, relative to the folder the archive is unpacked into: an
@@ -281,11 +325,44 @@ impl Distribution {
     pub fn without_mutations(self) -> Self {
         match self {
             Self::Cli { installed_at, .. } => Self::Cli { installer: None, installed_at, update_args: None },
-            Self::Registry { index_url, agent_id, allowed_archive_hosts, helpers, supported, home_env, sign_in_files, session_storage, .. } => {
-                Self::Registry { index_url, agent_id, allowed_archive_hosts, helpers, supported, home_env, sign_in_files, session_storage, kept_current: false }
+            Self::Registry { source, allowed_archive_hosts, helpers, supported, home_env, sign_in_files, session_storage, .. } => {
+                Self::Registry { source, allowed_archive_hosts, helpers, supported, home_env, sign_in_files, session_storage, kept_current: false }
             }
         }
     }
+}
+
+/// Where a registry agent's build to install comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuildSource {
+    /// The newest build the agent `agent_id` of the registry's index at `index_url` offers.
+    Index { index_url: String, agent_id: String },
+    /// `version` and no other: the registry is not read, and an installed build of it or later is kept as it is.
+    Pinned { version: Version, builds: Vec<PinnedBuild> },
+}
+
+impl BuildSource {
+    /// The version Mixdog holds the agent at; `None` for one kept at the registry's newest.
+    pub fn held(&self) -> Option<Version> {
+        match self {
+            Self::Pinned { version, .. } => Some(*version),
+            Self::Index { .. } => None,
+        }
+    }
+}
+
+/// The build of a held version for one system, as the registry names systems.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedBuild {
+    pub target: String,
+    /// Its archive's address: HTTPS, on one of the preset's hosts.
+    pub archive: String,
+    /// The program, relative to the folder the archive is unpacked into.
+    pub cmd: String,
+    /// What the program starts with on this system, ahead of the preset's own arguments.
+    pub args: Vec<String>,
+    /// The archive's SHA-256, in lowercase hex.
+    pub sha256: String,
 }
 
 /// How the user signs in to an agent from the app.
@@ -347,17 +424,13 @@ pub enum UsageReport {
         /// macOS stays as it is because `agy`'s keychain read runs `/usr/bin/security` as a child process.
         no_child_processes: bool,
     },
-    /// Another preset's report: reads the shared account's quota through the preset whose id is `preset_id`.
+    /// Another preset's report: reads the shared account's quota through the preset whose id is `preset_id`, for a preset
+    /// that runs under the very sign-in of that one.
     FromPreset { preset_id: String },
-}
-
-/// A running server that answers the quota itself: the server of the preset `preset_id` lists the slash command
-/// `command` among a session's commands and answers a prompt of it with the account's quota as text, with no model
-/// turn and no process started. While it serves a session it is asked instead of [`UsageReport::Command`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UsageServer {
-    pub preset_id: String,
-    pub command: String,
+    /// The preset's own running server answers the quota itself: it lists the slash command `command` among a session's
+    /// commands and answers a prompt of it with the quota of the account it runs under as text, with no model turn and
+    /// no process started. A server that is not running, or serves no session, is not asked.
+    Server { command: String },
 }
 
 /// How an agent runs with none of its own tools, for a session that is handed Mixdog's.
@@ -445,8 +518,6 @@ pub struct AgentPreset {
     pub login: Option<Login>,
     /// `None` for an agent whose CLI reports no quota.
     pub usage: Option<UsageReport>,
-    /// A running server that is asked the quota instead of the CLI's report, while it serves a session.
-    pub usage_server: Option<UsageServer>,
     /// The provider of Mixdog's own that signs in with the same vendor and reads the same quota: the agent's usage is
     /// priced as that provider's, and an account connected both ways is one quota entry, the provider's.
     pub same_quota_as: Option<String>,
@@ -493,6 +564,28 @@ fn antigravity_env() -> Vec<(String, String)> {
     vec![("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into()), ("BROWSER".into(), browser.value)]
 }
 
+/// Google's official ACP server held at 1.5.2, the build this preset was measured on, from Google's own download host.
+/// No build for an Intel Mac, where 1.5.2 hangs at its start and the preset is not supported.
+fn official_server_builds() -> BuildSource {
+    let build = |target: &str, folder: &str, file: &str, cmd: &str, sha256: &str| PinnedBuild {
+        target: target.into(),
+        archive: format!("https://dl.google.com/agy-extensions/releases/{folder}/agy-acp-server-1.5.2-{file}.zip"),
+        cmd: cmd.into(),
+        args: if folder == "linux" { vec!["--uid=".into()] } else { Vec::new() },
+        sha256: sha256.into(),
+    };
+    BuildSource::Pinned {
+        version: Version::new(1, 5, 2),
+        builds: vec![
+            build("windows-x86_64", "windows", "windows-x86_64", "agy_acp_server.exe", "5cbadd4f4df698572473d8890fc26ec2dc1724501f06e3a963941daec2bd21d6"),
+            build("windows-aarch64", "windows", "windows-arm64", "agy_acp_server.exe", "8a4b2ea8df2ffefae33309348752e9119d21a6d36090c0eb48631c2e8f5781ab"),
+            build("darwin-aarch64", "macos", "darwin-arm64", "agy_acp_server.par", "123a16d5c40a8ac99e20f01a62b68dd860fd96b1c528dfb8eaa37ca8733d4845"),
+            build("linux-x86_64", "linux", "linux-x86_64", "agy_acp_server.par", "99dd8612450805011619d7b8447ce374c289e00549d8557f36790e1dd6256852"),
+            build("linux-aarch64", "linux", "linux-arm64", "agy_acp_server.par", "e729e05ef54ef0763e48900032466b47fa7c9939cde257f93ba49410ab577acb"),
+        ],
+    }
+}
+
 /// The model ids of Google's own models in Antigravity's list: Google's official ACP server runs them, and offers no
 /// other model to a client it does not name as an editor.
 fn gemini() -> Vec<String> {
@@ -521,6 +614,7 @@ fn antigravity_quirks() -> Quirks {
         // "Session not found: <id>".
         // "Failed to rebuild agent" is not in 1.5.15 and is held for the versions other clients met it in.
         failure_mark: Some("⚠".into()),
+        quota_notice_prefix: None,
         signed_out_failures: vec!["UNAUTHENTICATED".into(), "(code 401)".into()],
         lost_session_failures: vec!["Session not found".into(), "Failed to rebuild agent".into()],
         effort_tiers: ["low", "medium", "high", "xhigh"].map(str::to_owned).to_vec(),
@@ -570,6 +664,7 @@ fn minimax_code() -> AgentPreset {
             mcp_call_deadline: None,
             account_refusals: Vec::new(),
             failure_mark: None,
+            quota_notice_prefix: None,
             signed_out_failures: vec!["Run `mcode login`".into()],
             lost_session_failures: Vec::new(),
             effort_tiers: Vec::new(),
@@ -593,12 +688,14 @@ fn minimax_code() -> AgentPreset {
         // Sign in in a terminal, where mcode can display the device code.
         login: None,
         usage: None,
-        usage_server: None,
         same_quota_as: None,
     }
 }
 
-/// The presets Mixdog ships. Antigravity splits its models across two presets that share a quota.
+/// The presets Mixdog ships. Antigravity's Gemini models run on Google's official ACP server, every other model on the
+/// agy CLI: each preset is a provider of its own, signed in on its own (the server in a home Mixdog keeps, the CLI where
+/// the CLI keeps it), so each reads the quota of the account it runs under, priced as the provider that signs in with
+/// Google.
 pub fn builtin() -> Vec<AgentPreset> {
     let official = AgentPreset {
         id: "antigravity".into(),
@@ -649,9 +746,10 @@ pub fn builtin() -> Vec<AgentPreset> {
             replies_without_prompt: false,
             // Neon / official ACP server may emit either `_meta.mcp` or `mcp_mixdog_<tool>` in `name`.
             mcp_tool_name: Some("mcp_{server}_{tool}".into()),
-            // No `⚠` failure mark: RPC errors arrive as prompt errors, though a usage-limit stop can arrive as
-            // ordinary reply text with a normal stop.
+            // No `⚠` failure mark: RPC errors arrive as prompt errors, while CCPA quota exhaustion in 1.5.2 arrives as
+            // one plain `agent_message_chunk` (`quota_errors.py`) followed by a normal `end_turn`.
             failure_mark: None,
+            quota_notice_prefix: Some("Usage Limit Reached\n\nYou have reached your current quota for this period.".into()),
             signed_out_failures: vec!["UNAUTHENTICATED".into(), "(code 401)".into(), "Authentication required".into()],
             // It answers a prompt of a session it does not hold with -32002, which is a lost session whatever it says.
             lost_session_failures: vec!["Session not found".into(), "session is unknown".into()],
@@ -679,8 +777,8 @@ pub fn builtin() -> Vec<AgentPreset> {
             ..antigravity_quirks()
         },
         distribution: Distribution::Registry {
-            index_url: "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json".into(),
-            agent_id: "antigravity-acp".into(),
+            // The registry's `antigravity-acp` became the agy CLI after 1.5.2, which is not this server.
+            source: official_server_builds(),
             allowed_archive_hosts: vec!["dl.google.com".into()],
             // The harness the server drives: without it the server starts and fails each turn ("Localharness not found.").
             helpers: vec![if cfg!(windows) { "localharness_external.exe" } else { "localharness_external" }.into()],
@@ -703,8 +801,9 @@ pub fn builtin() -> Vec<AgentPreset> {
             opens_browser: false,
             link_line: "Open the following link to authenticate the ACP server:".into(),
         }),
-        usage: Some(UsageReport::FromPreset { preset_id: "antigravity-cli".into() }),
-        usage_server: None,
+        // Measured: agy_acp_server 1.5.2 lists `usage` among its commands and answers it itself in under a second. The
+        // CLI's report is of the CLI's sign-in, which need not be this server's.
+        usage: Some(UsageReport::Server { command: "usage".into() }),
         same_quota_as: Some("antigravity-oauth".into()),
     };
     let cli = AgentPreset {
@@ -752,9 +851,8 @@ pub fn builtin() -> Vec<AgentPreset> {
             env_remove: if cfg!(target_os = "linux") { vec!["DISPLAY".into(), "WAYLAND_DISPLAY".into()] } else { Vec::new() },
             no_child_processes: cfg!(windows),
         }),
-        // Measured: agy_acp_server 1.5.2 lists `usage` among its commands and answers it itself in under a second;
-        // `agy acp` 1.5.21 does not list it and hands the same text to its model (a 25 s turn of about 49k tokens).
-        usage_server: Some(UsageServer { preset_id: "antigravity".into(), command: "usage".into() }),
+        // `agy acp` 1.5.21 does not list `usage` and hands the text to its model (a 25 s turn of about 49k tokens): the
+        // official server, which answers it, runs under a sign-in of its own, so the CLI's quota is its own report's.
         same_quota_as: Some("antigravity-oauth".into()),
         // Below it the CLI lists only Gemini models to a client that is not an allowed editor.
         minimum_version: Version::new(1, 5, 1),
@@ -807,7 +905,8 @@ mod tests {
         assert_eq!((official.quirks.runs_default, cli.quirks.runs_default), (true, false));
         assert_eq!((official.quirks.chars_per_token(), cli.quirks.chars_per_token()), (Some(3.0), None));
         assert_eq!([&official, &cli].map(|preset| preset.same_quota_as.as_deref()), [Some("antigravity-oauth"); 2]);
-        assert_eq!(official.usage, Some(UsageReport::FromPreset { preset_id: "antigravity-cli".into() }));
+        // Each reads the account it runs under: the server answers its own, the CLI reports its own.
+        assert_eq!(official.usage, Some(UsageReport::Server { command: "usage".into() }));
         assert_eq!(
             cli.usage,
             Some(UsageReport::Command {
@@ -816,9 +915,65 @@ mod tests {
                 no_child_processes: cfg!(windows),
             })
         );
-        assert_eq!(cli.usage_server, Some(UsageServer { preset_id: "antigravity".into(), command: "usage".into() }));
         assert!(matches!(official.distribution, Distribution::Registry { .. }) && official.version_args.is_empty());
         assert!(matches!(cli.distribution, Distribution::Cli { .. }));
+    }
+
+    /// The official server is held at 1.5.2, the registry not followed: each system's archive and SHA-256 as measured on
+    /// Google's own download host, and a build exactly where the preset is supported (none for an Intel Mac).
+    #[test]
+    fn the_official_server_is_held_at_its_measured_version() {
+        let Distribution::Registry { source: BuildSource::Pinned { version, builds }, allowed_archive_hosts, supported, .. } =
+            shipped("antigravity").distribution
+        else {
+            panic!("the official server is held at one version")
+        };
+        assert_eq!(version, Version::new(1, 5, 2));
+        let releases = "https://dl.google.com/agy-extensions/releases";
+        let measured = [
+            (
+                "windows-x86_64",
+                "windows/agy-acp-server-1.5.2-windows-x86_64.zip",
+                "agy_acp_server.exe",
+                "5cbadd4f4df698572473d8890fc26ec2dc1724501f06e3a963941daec2bd21d6",
+            ),
+            (
+                "windows-aarch64",
+                "windows/agy-acp-server-1.5.2-windows-arm64.zip",
+                "agy_acp_server.exe",
+                "8a4b2ea8df2ffefae33309348752e9119d21a6d36090c0eb48631c2e8f5781ab",
+            ),
+            (
+                "darwin-aarch64",
+                "macos/agy-acp-server-1.5.2-darwin-arm64.zip",
+                "agy_acp_server.par",
+                "123a16d5c40a8ac99e20f01a62b68dd860fd96b1c528dfb8eaa37ca8733d4845",
+            ),
+            (
+                "linux-x86_64",
+                "linux/agy-acp-server-1.5.2-linux-x86_64.zip",
+                "agy_acp_server.par",
+                "99dd8612450805011619d7b8447ce374c289e00549d8557f36790e1dd6256852",
+            ),
+            (
+                "linux-aarch64",
+                "linux/agy-acp-server-1.5.2-linux-arm64.zip",
+                "agy_acp_server.par",
+                "e729e05ef54ef0763e48900032466b47fa7c9939cde257f93ba49410ab577acb",
+            ),
+        ];
+        let named: Vec<(&str, String, &str, &str)> =
+            builds.iter().map(|build| (build.target.as_str(), build.archive.clone(), build.cmd.as_str(), build.sha256.as_str())).collect();
+        let expected: Vec<(&str, String, &str, &str)> =
+            measured.iter().map(|&(target, file, cmd, sha256)| (target, format!("{releases}/{file}"), cmd, sha256)).collect();
+        assert_eq!(named, expected);
+        for build in &builds {
+            assert!(crate::registry::allowed_archive(&build.archive, &allowed_archive_hosts), "{build:?}");
+            let args: &[&str] = if build.target.starts_with("linux") { &["--uid="] } else { &[] };
+            assert_eq!(build.args, args, "{build:?}");
+        }
+        let here = crate::registry::this_target();
+        assert_eq!(supported, here.is_some_and(|target| builds.iter().any(|build| build.target == target)), "{here:?}");
     }
 
     /// The CLI is looked for under its other name too, and on macOS in the folders Homebrew links into, which an app
@@ -848,5 +1003,26 @@ mod tests {
         );
         assert_eq!(handed["disabledTools"].as_array().map(Vec::len), Some(15));
         assert_eq!(meta.settings(false, official.quirks.mcp_max_output_bytes), serde_json::json!({ "disabledTools": handed["disabledTools"] }));
+    }
+
+    #[test]
+    fn official_quota_notice_matches_only_verbatim_limit_chunks() {
+        let (official, cli) = (shipped("antigravity"), shipped("antigravity-cli"));
+        let base = "Usage Limit Reached\n\nYou have reached your current quota for this period.";
+        let with_delay = format!("{base} Your limit will reset in 3 days, 8 hours.");
+        let with_moment = format!("{base} Your limit will reset on Apr 15, 2026 12:00 UTC.");
+
+        assert_eq!(official.quirks.quota_notice(base).as_deref(), Some(base));
+        assert_eq!(official.quirks.quota_notice(&with_delay).as_deref(), Some(with_delay.as_str()));
+        assert_eq!(official.quirks.quota_notice(&with_moment).as_deref(), Some(with_moment.as_str()));
+        assert_eq!(official.quirks.trailing_failure_notice(&with_delay, false, false).as_deref(), Some(with_delay.as_str()));
+        assert_eq!(official.quirks.trailing_failure_notice(&with_delay, true, true).as_deref(), Some(with_delay.as_str()));
+        assert_eq!(official.quirks.trailing_failure_notice(&with_delay, true, false), None, "a normal answer ending on the words is a reply");
+
+        assert_eq!(official.quirks.quota_notice("Usage Limit Reached\n\nHere is how we handle quota errors."), None);
+        assert_eq!(official.quirks.quota_notice(&format!("{base}\n\nExtra paragraph.")), None);
+        assert_eq!(official.quirks.quota_notice(&format!("{base} Something else.")), None);
+        assert_eq!(official.quirks.quota_notice(&format!("Quote:\n\n{base}")), None);
+        assert_eq!(cli.quirks.quota_notice(&with_delay), None);
     }
 }

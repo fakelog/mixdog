@@ -13,7 +13,6 @@ import {
   previewKey,
   purgeEmptySessionPreviews,
 } from './image-preview-store.ts';
-import { purgeRemovedSessionPreviews } from './session-catalog-cache.ts';
 import { MarkdownSessionContext } from './MarkdownLink.tsx';
 import { TranscriptRow, loadAttachmentThumbnail } from './transcript-row.tsx';
 import { imagePreviewCache, imagePreviewKey, registerImagePreview } from './transcript-metrics.ts';
@@ -113,6 +112,28 @@ test('a restored row finds each chip’s original by the line that draws it', as
   const sources = [...markup.matchAll(/<img[^>]+src="([^"]+)"/g)].map((match) => match[1]);
   assert.deepEqual(sources, [url('B'), url('C')]);
   assert.ok(markup.indexOf(url('B')) > markup.indexOf('Image'));
+});
+
+test('a row recording one record per name of shared bytes draws one card per chip, none extra', () => {
+  const [image, file] = ['c'.repeat(64), 'd'.repeat(64)];
+  const lines = ['[Image: source: x.png, 20x20]', '[Image: source: y.png, 20x20]'];
+  const text = `look\n${lines.join('\n')}\n[File #3: a.md] [File #4: b.md]`;
+  const record = (id, kind, name, mimeType) => ({ id, attachmentRef: id, kind, name, mimeType, size: 7 });
+  const item = {
+    kind: 'user',
+    id: 'aliases',
+    text,
+    imageRefs: lines.map((line) => ({ line, ref: image })),
+    attachments: [
+      record(image, 'image', 'x.png', 'image/png'),
+      record(image, 'image', 'y.png', 'image/png'),
+      record(file, 'text', 'a.md', 'text/markdown'),
+      record(file, 'text', 'b.md', 'text/markdown'),
+    ],
+  };
+  const markup = renderRow('chat-aliases', item);
+  const cards = [...markup.matchAll(/class="attachment-card [^"]*" data-tooltip="([^"]*)"/g)].map((match) => match[1]);
+  assert.deepEqual(cards, ['x.png', 'y.png', 'a.md', 'b.md']);
 });
 
 test('an image without a stored original keeps an empty slot before one that has it', async () => {
@@ -221,18 +242,6 @@ test('deleting a session clears this window even when another window already del
   await a.deleteSession('s');
   assert.equal(a.peek('s|1'), undefined);
   assert.equal(await a.get('s|1'), undefined);
-});
-
-test('a removed session in the catalog deletes its previews, a listed or kept one does not', async () => {
-  await persistentImagePreviews.put('gone|1', 'gone', url('1'));
-  await persistentImagePreviews.put('stay|1', 'stay', url('2'));
-  await persistentImagePreviews.put('new|1', 'new', url('3'));
-  const row = (id) => ({ id });
-  purgeRemovedSessionPreviews([row('gone'), row('stay'), row('new')], [row('stay')], new Set(['new']));
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.equal(await persistentImagePreviews.get('gone|1'), undefined);
-  assert.equal(await persistentImagePreviews.get('stay|1'), url('2'));
-  assert.equal(await persistentImagePreviews.get('new|1'), url('3'));
 });
 
 test('image preview hot map counts in the shared budget and clears on idle reclaim while keeping backend data; transcript imagePreviewCache clears on idle reclaim', async () => {

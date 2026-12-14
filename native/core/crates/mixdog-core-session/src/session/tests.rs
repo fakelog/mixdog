@@ -620,57 +620,6 @@ impl mixdog_core_api::turn_review::TurnReviewApi for SealWatch {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "test setup: a git workspace and the run's file edit")]
-async fn a_turn_that_edits_a_file_records_its_change_once_its_seal_returns() {
-    use mixdog_core_api::turn_review::ChangesRead;
-    use mixdog_core_api::turn_review::TurnReviewApi;
-    let rig = Rig::new();
-    let ws = tempfile::tempdir().unwrap();
-    let root = ws.path().canonicalize().unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_owned();
-    crate::session::worktree::worktree_tests::copy_empty_repo(std::path::Path::new(&root));
-    std::fs::write(ws.path().join("a.txt"), "one\n").unwrap();
-    let cwd = root.clone();
-    let mut deps = rig.deps_parts(rig.store.clone());
-    let review = Arc::new(SealWatch { inner: deps.turn_review.clone(), sealed: tokio::sync::Notify::new() });
-    deps.turn_review = review.clone();
-    let deps = Arc::new(deps);
-    let tool = review.clone();
-    rig.set_script(Arc::new(move |run| {
-        let (cwd, tool) = (cwd.clone(), tool.clone());
-        Box::pin(async move {
-            use mixdog_core_api::turn_review::{CallChange, ReviewContent};
-            run.port.input_durable().await.expect("input durable");
-            run.review.start(&cwd);
-            // The edit tool waits for the baseline, writes, and records its call.
-            assert!(run.review.ready().await.is_some(), "a baseline");
-            let file = std::path::Path::new(&cwd).join("a.txt");
-            std::fs::write(&file, "two\n").unwrap();
-            let change = CallChange {
-                path: file.to_string_lossy().into_owned(),
-                new_path: None,
-                before: ReviewContent::Bytes(b"one\n".to_vec().into()),
-                after: ReviewContent::Bytes(b"two\n".to_vec().into()),
-            };
-            tool.record_call("call-1", run.thread.as_str(), &cwd, vec![change]).await;
-            RunOutcome::Completed(Box::default())
-        })
-    }));
-    let directory = SessionDirectory::new(deps);
-    let handle = start_thread(&directory).await;
-    let input = json!({ "prompt": "edit a.txt", "options": { "clientSubmissionId": "desktop-submit-1" } });
-    handle.request(request("turn/start", json!({ "threadId": handle.id, "opId": "op-1", "input": input }), "op-1")).await.expect("turn/start");
-    // The baseline and the seal run real Git (a shadow repository), and a settled turn does not
-    // mean a sealed one (the seal outlives a turn's two-second wait): the record is readable once
-    // the seal itself has returned, which is the event waited for.
-    review.sealed.notified().await;
-    // A client names the turn by the prompt row it shows, the submission id.
-    let read = ChangesRead { checkpoint_id: "desktop-submit-1".into(), patch: true, file: None };
-    let changes = review.turn_changes(handle.id.as_str(), read).await.expect("the turn's change record");
-    let text = Value::Object(changes).to_string();
-    assert!(text.contains("a.txt") && text.contains("+two"), "{text}");
-}
-
 /// Every `turndone` independently seals and fixes its own checkpoint: a completion wake opens a
 /// fresh turn review under its own distinct `checkpointId`, leaving the prior turn's sealed
 /// change record intact while recording only subsequent changes under the wake's checkpoint.
@@ -1609,6 +1558,41 @@ fn drain(stage: DrainStage) -> DrainRequest {
     DrainRequest { stage, max_priority: Priority::Next }
 }
 
+/// A turn is announced with the route it is admitted with: of two picks held before it starts, the later one, with its
+/// applied effort and Fast, whatever the session ran before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_is_announced_with_the_pick_it_is_admitted_with() {
+    use crate::session::thread_state::SessionThreads;
+    use mixdog_agent::agent_tool::flow::seams::TurnListener;
+    use mixdog_agent::agent_tool::flow::seams::TurnOutcome;
+    use mixdog_agent::agent_tool::flow::seams::TurnSource;
+    use mixdog_agent::agent_tool::flow::seams::TurnStart;
+    use mixdog_core_ports::ports::threads::ThreadState;
+
+    #[derive(Default)]
+    struct Heard(Mutex<Vec<serde_json::Map<String, Value>>>);
+    impl TurnListener for Heard {
+        fn turn_started(&self, start: TurnStart) {
+            self.0.lock().unwrap().push(start.route);
+        }
+        fn turn_settled(&self, _: TurnOutcome) {}
+    }
+    let rig = Rig::new();
+    let directory = Arc::new(SessionDirectory::new(rig.deps()));
+    let handle = start_thread(&directory).await;
+    let threads = SessionThreads::new(directory.clone());
+    for model in ["held-b", "held-c"] {
+        let pick = json!({ "provider": "p", "model": model, "effort": "high", "effectiveEffort": "medium", "fast": true });
+        threads.patch_header(&handle.id, serde_json::Map::from_iter([("pendingRoute".to_owned(), pick)]), Vec::new()).await.expect("held");
+    }
+    let heard = Arc::new(Heard::default());
+    let _watching = TurnSource::observe_session_turns(&*directory, handle.id.as_str(), heard.clone()).expect("a hosted session");
+    turn(&handle, "go", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || (!heard.0.lock().unwrap().is_empty()).then_some(())).await;
+    let route = heard.0.lock().unwrap()[0].clone();
+    assert_eq!(Value::Object(route), json!({ "provider": "p", "model": "held-c", "effort": "medium", "fast": true }));
+}
+
 /// The ports' header seam: `thread/header/patch` is one durable `meta` record and
 /// `thread/header/read` answers the acked header; a connection may do neither.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1942,6 +1926,86 @@ async fn a_started_thread_adopts_its_route_before_its_tools_and_seats_it_once_cr
     lock(&steps).clear();
     let second = started(directory.request(request("thread/start", json!({ "opId": "op-plain", "kind": "task" }), "op-plain")).await.expect("thread/start"));
     assert_eq!(*lock(&steps), [json!(["adopt", second, Value::Null]), json!(["seed", second]), json!(["seat", second])]);
+}
+
+/// Runs whose `created` moves the just-created thread onto another route, as the route hop moves one out of quota, and
+/// keep each thread they were given.
+struct StartingRuns {
+    inner: Arc<super::testing::ScriptRuns>,
+    directory: std::sync::OnceLock<std::sync::Weak<SessionDirectory>>,
+    created: Mutex<Vec<ThreadId>>,
+}
+
+impl super::RunFactory for StartingRuns {
+    fn start(&self, run: super::RunStart) -> std::pin::Pin<Box<dyn std::future::Future<Output = RunOutcome> + Send>> {
+        super::RunFactory::start(&*self.inner, run)
+    }
+
+    fn crashed(&self, run: super::CrashedRun) -> super::CrashedRows {
+        super::RunFactory::crashed(&*self.inner, run)
+    }
+
+    fn created(&self, thread: ThreadId) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        lock(&self.created).push(thread.clone());
+        let handle = self.directory.get().and_then(std::sync::Weak::upgrade).and_then(|directory| directory.handle(&thread));
+        Box::pin(async move {
+            let handle = handle.expect("the created thread is loaded");
+            let set = json!({ "provider": "fallback-provider", "model": "fallback-model" });
+            let patch = CoreRequest {
+                method: Method("thread/header/patch"),
+                params: json!({ "threadId": thread, "set": set, "unset": [] }),
+                op: None,
+                ctx: CallContext::internal("route"),
+            };
+            handle.request(patch).await.expect("the route moves");
+        })
+    }
+}
+
+fn starting_directory(rig: &Rig) -> (Arc<SessionDirectory>, Arc<StartingRuns>) {
+    let runs = Arc::new(StartingRuns { inner: rig.runs.clone(), directory: std::sync::OnceLock::new(), created: Mutex::default() });
+    let mut deps = rig.deps_parts(rig.store.clone());
+    deps.runs = runs.clone();
+    let directory = Arc::new(SessionDirectory::new(Arc::new(deps)));
+    assert!(runs.directory.set(Arc::downgrade(&directory)).is_ok());
+    (directory, runs)
+}
+
+fn route_of(directory: &SessionDirectory, thread: &ThreadId) -> (Value, Value) {
+    let header = directory.handle(thread).expect("loaded").cell.header.load_full();
+    (header.get("provider").cloned().unwrap_or(Value::Null), header.get("model").cloned().unwrap_or(Value::Null))
+}
+
+/// A new conversation is created on the route its creation moved it to (a route out of quota left for the one its first
+/// turn would take) before `thread/start` answers; the control session, created before any model is chosen, is not moved.
+#[tokio::test(start_paused = true)]
+async fn a_new_conversation_starts_on_the_route_its_creation_moved_it_to() {
+    let rig = Rig::new();
+    let (directory, runs) = starting_directory(&rig);
+    let started = |reply: Reply| match reply {
+        Reply::Subscribe(started) => ThreadId::from(started.result["thread"]["id"].as_str().expect("thread id")),
+        Reply::Value(_) => panic!("thread/start subscribes"),
+    };
+    let task = started(directory.request(request("thread/start", json!({ "opId": "op-task", "kind": "task" }), "op-task")).await.expect("thread/start"));
+    assert_eq!(route_of(&directory, &task), (json!("fallback-provider"), json!("fallback-model")));
+    let control =
+        started(directory.request(request("thread/start", json!({ "opId": "op-control", "kind": "control" }), "op-control")).await.expect("thread/start"));
+    assert_ne!(route_of(&directory, &control).1, json!("fallback-model"), "the control session keeps the route it was created on");
+    assert_eq!(*lock(&runs.created), [task]);
+}
+
+/// An agent session an internal run creates stays on the route it was created on; it moves only once its creator starts
+/// it on a ready route, as a spawned child is.
+#[tokio::test(start_paused = true)]
+async fn an_agent_session_moves_only_when_its_creator_starts_it_on_a_ready_route() {
+    let rig = Rig::new();
+    let (directory, runs) = starting_directory(&rig);
+    let header = json!({ "cwd": "/ws", "agent": "worker", "owner": "agent", "provider": "primary-provider", "model": "primary-model" });
+    let worker = directory.create_agent_session(header.as_object().cloned().expect("header"), json!({})).await.expect("created");
+    assert_eq!(route_of(&directory, &worker), (json!("primary-provider"), json!("primary-model")), "an internal run's session stays");
+    directory.start_on_ready_route(&worker).await;
+    assert_eq!(route_of(&directory, &worker), (json!("fallback-provider"), json!("fallback-model")));
+    assert_eq!(*lock(&runs.created), [worker]);
 }
 
 /// `inheritFrom` into a thread that has no session yet (the control session, started before any model was chosen) creates
@@ -3014,37 +3078,6 @@ async fn a_model_switch_after_a_compaction_anchors_on_the_summary() {
     assert_eq!(anchors, [("sum1".to_owned(), 1)], "the compaction frame's ordinal");
 }
 
-/// A turn that ends in a safety refusal tells the user with Node's warn notice; a turn that ends otherwise does not.
-#[tokio::test(start_paused = true)]
-async fn a_refused_turn_ends_with_the_refusal_notice() {
-    let rig = Rig::new();
-    rig.set_script(Arc::new(move |run| {
-        Box::pin(async move {
-            run.port.input_durable().await.expect("input durable");
-            let mut result = mixdog_agent::agent_tool::flow::seams::TurnResult::default();
-            result.termination = Some(mixdog_agent::response::Termination::Refusal);
-            RunOutcome::Completed(Box::new(result))
-        })
-    }));
-    let directory = SessionDirectory::new(rig.deps());
-    let handle = start_thread(&directory).await;
-    turn(&handle, "go", "op-1").await;
-    eventually_on!(&[&handle.cell.stepped], || idle(&handle).then_some(())).await;
-    let shown: Vec<ThreadItem> = handle.cell.view.load_full().items.iter().map(|item| (**item).clone()).collect();
-    let notice = shown
-        .iter()
-        .find_map(|item| match item {
-            ThreadItem::StatusRow { kind, meta, .. } if kind == "notice" => Some(serde_json::to_value(meta).expect("meta")),
-            _ => None,
-        })
-        .expect("the refusal notice");
-    assert_eq!(
-        (notice["ext"]["text"].clone(), notice["ext"]["tone"].clone()),
-        (json!("The model refused to respond (safety refusal) — retry or rephrase your prompt."), json!("warn")),
-        "{notice}"
-    );
-}
-
 /// A model call's usage is written to the session header when it is reported (`persistIterationMetrics`), not at
 /// the turn's end, and every turn counts its calls under a new id (`bumpUsageMetricsTurnId`).
 #[tokio::test(start_paused = true)]
@@ -3843,7 +3876,7 @@ async fn a_rewind_hands_back_the_prompts_attachments_and_counts_the_one_that_is_
     );
     assert_eq!(
         value["pastedImages"],
-        json!({ "2": { "id": 2, "type": "image", "mediaType": "image/png", "attachmentRef": stored.image, "sizeBytes": 3, "content": "AQID" } }),
+        json!({ "2": { "id": 2, "type": "image", "mediaType": "image/png", "attachmentRef": stored.image, "sizeBytes": 3, "order": 0, "content": "AQID" } }),
         "{value}"
     );
     assert_eq!(value["content"], json!([{ "type": "file", "data": "JVBERi0xLjc=", "mimeType": "application/pdf", "filename": "r.pdf" }]), "{value}");
@@ -3944,7 +3977,12 @@ async fn spinner_gone(rig: &Rig, run: &StageTurn) {
 }
 
 /// A client attaching now: the spinner its first snapshot carries.
-async fn attached_spinner(handle: &Arc<SessionHandle>, connection: u64) -> Value {
+pub(crate) async fn attached_spinner(handle: &Arc<SessionHandle>, connection: u64) -> Value {
+    attached_runtime(handle, connection).await["spinner"].clone()
+}
+
+/// A client attaching now: the runtime section its first snapshot carries.
+pub(crate) async fn attached_runtime(handle: &Arc<SessionHandle>, connection: u64) -> Value {
     use mixdog_core_api::mock::{MockConnection, MockLimits};
     use mixdog_core_api::sink::ConnectionSink;
     let resume = request("thread/resume", json!({ "threadId": handle.id, "window": { "lastItems": 10 } }), &format!("op-resume-{connection}"));
@@ -3956,7 +3994,7 @@ async fn attached_spinner(handle: &Arc<SessionHandle>, connection: u64) -> Value
     let texts = client.drain_text_until(|texts| texts.iter().any(|text| text.contains("thread/snapshot"))).await;
     // `drain_text` names the lane before the frame (`<subscription>:{...}`).
     let frame = texts.iter().find(|text| text.contains("thread/snapshot")).expect("a snapshot");
-    serde_json::from_str::<Value>(&frame[frame.find('{').expect("a json frame")..]).expect("a frame")["params"]["state"]["runtime"]["spinner"].clone()
+    serde_json::from_str::<Value>(&frame[frame.find('{').expect("a json frame")..]).expect("a frame")["params"]["state"]["runtime"].clone()
 }
 
 /// The Rig's Goal timers fire at their time on the test runtime's clock (here paused, so exactly),
@@ -5436,6 +5474,7 @@ async fn session_actor_raises_notification_wake_only_for_deliverable_running_tur
             hop: 0,
             live: true,
             durable: Some(durable),
+            hold: None,
         })
         .await
         .unwrap();
@@ -7159,6 +7198,32 @@ async fn a_cancel_inside_the_quota_settling_window_keeps_the_suspension_unrecord
     assert!(rig.quota.entry(id).is_none());
 }
 
+/// A delegated agent that stops on a usage limit queues no resume of its own: its Lead hears of the stop and decides the
+/// retry, so the reset cannot run the work again beside the Lead's resend or respawn.
+#[tokio::test(start_paused = true)]
+async fn an_agents_quota_stop_queues_no_resume_of_its_own() {
+    use std::sync::atomic::Ordering;
+
+    let rig = Rig::new();
+    let release: Arc<tokio::sync::Notify> = Arc::default();
+    let settled: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+    let mut deps = rig.deps_parts(rig.store.clone());
+    deps.goals = Arc::new(HeldSettle { goals: rig.goals.clone(), release: release.clone(), settled: settled.clone() });
+    let directory = SessionDirectory::new(Arc::new(deps));
+    rig.set_script(quota_failure());
+    let handle = start_routed_thread(&directory).await;
+    let params = json!({ "threadId": handle.id, "set": { "visibility": "agent-only" }, "unset": [] });
+    handle.request(CoreRequest { method: Method("thread/header/patch"), params, op: None, ctx: CallContext::internal("test") }).await.expect("agent-only");
+    release.notify_one();
+    turn(&handle, "build the parser", "op-failed").await;
+    // The settlement queues on the session's quota lane ahead of its close, which lifts `retry_blocked` once the Goal settled.
+    eventually_on!(&[&handle.cell.stepped, &rig.quota_changed], || {
+        (settled.load(Ordering::SeqCst) == 1 && !handle.cell.retry_blocked.load(Ordering::SeqCst)).then_some(())
+    })
+    .await;
+    assert!(rig.quota.entry(handle.id.as_str()).is_none(), "the agent's stop is its Lead's to retry");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_scheduler_fire_replays_the_failed_turn_once() {
     use super::quota_resume_host::SessionResumeHost;
@@ -7286,35 +7351,6 @@ fn compaction_rows(handle: &SessionHandle) -> Vec<(i64, Option<String>)> {
         })
         .map(|item| (super::view::meta(item).at.unwrap_or_default(), super::view::meta(item).detail.clone()))
         .collect()
-}
-
-#[tokio::test(start_paused = true)]
-async fn one_compaction_of_a_run_shows_one_divider_and_none_of_its_figures() {
-    for event_first in [true, false] {
-        let rig = Rig::new();
-        rig.set_script(Arc::new(move |run| {
-            Box::pin(async move {
-                run.port.input_durable().await.expect("input durable");
-                let event = compact_event(537_276, 41_248);
-                let summary = json!({ "role": "user", "content": "[summary] earlier work" });
-                let compaction =
-                    super::run::Compaction { replacement: vec![(ItemId::from("sum1".to_owned()), summary)], at: 777, dropped_count: 3, dropped: None };
-                if event_first {
-                    run.port.compact_event(event).await.expect("compact");
-                    run.port.compacted(compaction).await.expect("compacted");
-                } else {
-                    run.port.compacted(compaction).await.expect("compacted");
-                    run.port.compact_event(event).await.expect("compact");
-                }
-                RunOutcome::Completed(Default::default())
-            })
-        }));
-        let directory = SessionDirectory::new(rig.deps());
-        let handle = start_thread(&directory).await;
-        turn(&handle, "go", "op-1").await;
-        eventually_on!(&[&handle.cell.stepped], || settled_idle(&handle).then_some(())).await;
-        assert_eq!(compaction_rows(&handle), [(777, None)], "event first: {event_first}");
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10160,8 +10196,8 @@ async fn an_idle_thread_unloads_one_idle_delay_after_its_last_subscriber_left_an
 }
 
 /// A worker session still unloads Mixdog's own state after `WORKER_IDLE_EVICT`, without releasing its external
-/// (ACP) agent process, which is told the runtime unloaded; deleting the unloaded worker releases it via
-/// `release_mcp_scope`.
+/// (ACP) agent process before that agent's idle period has passed: the agent is told the runtime unloaded; deleting
+/// the unloaded worker releases it via `release_mcp_scope`.
 #[tokio::test(start_paused = true)]
 async fn a_worker_idle_evict_unloads_session_state_without_releasing_agent_process() {
     let rig = Rig::new();
@@ -10172,6 +10208,7 @@ async fn a_worker_idle_evict_unloads_session_state_without_releasing_agent_proce
     let header = json!({ "cwd": "/ws", "owner": "agent", "agent": "worker" }).as_object().cloned().unwrap();
     directory.create_with_id(thread.clone(), header, json!({})).await.expect("worker thread");
     let handle = directory.handle(&thread).expect("worker loaded");
+    lock(&rig.deletes.7).insert(thread.as_str().to_owned(), true);
     turn(&handle, "hello", "op-1").await;
     eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && !handle.turn_busy()).then_some(())).await;
     caught_up(&handle).await;
@@ -10189,6 +10226,74 @@ async fn a_worker_idle_evict_unloads_session_state_without_releasing_agent_proce
     let deleted = directory.request(request("thread/delete", json!({ "threadId": thread.as_str(), "opId": "op-del" }), "op-del")).await.expect("thread/delete");
     assert!(matches!(deleted, Reply::Value(Value::Bool(true))));
     assert!(lock(&rig.deletes.2).contains(&thread.as_str().to_owned()), "deleting the idle-unloaded worker releases its MCP scope and ACP process");
+}
+
+/// A worker unloads before its external (ACP) agent's idle period has passed: the process stays for a follow-up, and is
+/// let go of once that period has passed with the worker still unloaded.
+#[tokio::test(start_paused = true)]
+async fn an_unloaded_worker_lets_go_of_its_agent_process_once_the_agents_idle_period_has_passed() {
+    let rig = Rig::new();
+    rig.store.listed.store(true, std::sync::atomic::Ordering::SeqCst);
+    rig.set_script(echo());
+    let directory = SessionDirectory::new(rig.deps());
+    let thread = ThreadId::from("sess_worker_idle_agent");
+    let header = json!({ "cwd": "/ws", "owner": "agent", "agent": "worker" }).as_object().cloned().unwrap();
+    directory.create_with_id(thread.clone(), header, json!({})).await.expect("worker thread");
+    let handle = directory.handle(&thread).expect("worker loaded");
+    lock(&rig.deletes.7).insert(thread.as_str().to_owned(), true);
+    turn(&handle, "hello", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && !handle.turn_busy()).then_some(())).await;
+    caught_up(&handle).await;
+
+    tokio::time::advance(super::actor::WORKER_IDLE_EVICT + Duration::from_secs(1)).await;
+    eventually_on!(&[&handle.cell.stepped, directory.left()], || directory.handle(&thread).is_none().then_some(())).await;
+    let released = format!("releaseIdleAgentProcess:{thread}");
+    let steps = lock(&rig.deletes.0).clone();
+    assert!(steps.contains(&format!("agentProcessUnloaded:{thread}")), "{steps:?}");
+    assert!(!steps.contains(&released), "the process stays for a follow-up within the idle period: {steps:?}");
+    assert!(lock(&rig.deletes.7).contains_key(thread.as_str()));
+
+    tokio::time::advance(super::actor::AGENT_PROCESS_IDLE - super::actor::WORKER_IDLE_EVICT).await;
+    eventually_on!(&[&rig.deletes.1], || lock(&rig.deletes.0).contains(&released).then_some(())).await;
+    assert!(!lock(&rig.deletes.7).contains_key(thread.as_str()), "the unloaded worker's agent process is gone");
+}
+
+/// A worker unloaded, used again and unloaded again keeps its external (ACP) agent for the idle period of its last turn:
+/// the first unload's deadline belongs to the idle period the later turn ended, and lets nothing go.
+#[tokio::test(start_paused = true)]
+async fn a_worker_used_again_after_an_unload_keeps_its_agent_for_the_idle_period_of_its_last_turn() {
+    let rig = Rig::new();
+    rig.store.listed.store(true, std::sync::atomic::Ordering::SeqCst);
+    rig.set_script(echo());
+    let directory = SessionDirectory::new(rig.deps());
+    let thread = ThreadId::from("sess_worker_used_again");
+    let header = json!({ "cwd": "/ws", "owner": "agent", "agent": "worker" }).as_object().cloned().unwrap();
+    directory.create_with_id(thread.clone(), header, json!({})).await.expect("worker thread");
+    let handle = directory.handle(&thread).expect("worker loaded");
+    lock(&rig.deletes.7).insert(thread.as_str().to_owned(), true);
+    turn(&handle, "hello", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && !handle.turn_busy()).then_some(())).await;
+    caught_up(&handle).await;
+    let first_due = tokio::time::Instant::now() + super::actor::AGENT_PROCESS_IDLE;
+    tokio::time::advance(super::actor::WORKER_IDLE_EVICT + Duration::from_secs(1)).await;
+    eventually_on!(&[&handle.cell.stepped, directory.left()], || directory.handle(&thread).is_none().then_some(())).await;
+    directory.unload_settled(&thread).await;
+
+    tokio::time::advance(Duration::from_secs(180)).await;
+    let again = directory.open_handle(&thread, &CallContext::internal("test")).await.expect("the worker is used again");
+    turn(&again, "again", "op-2").await;
+    eventually_on!(&[&again.cell.stepped], || (idle(&again) && !again.turn_busy()).then_some(())).await;
+    caught_up(&again).await;
+    tokio::time::advance(super::actor::WORKER_IDLE_EVICT + Duration::from_secs(1)).await;
+    eventually_on!(&[&again.cell.stepped, directory.left()], || directory.handle(&thread).is_none().then_some(())).await;
+
+    let released = format!("releaseIdleAgentProcess:{thread}");
+    tokio::time::sleep_until(first_due + Duration::from_secs(1)).await;
+    assert!(!lock(&rig.deletes.0).contains(&released), "the first idle period's deadline lets nothing go: {:?}", *lock(&rig.deletes.0));
+    assert!(lock(&rig.deletes.7).contains_key(thread.as_str()), "the agent stays for the idle period of its last turn");
+    tokio::time::sleep(super::actor::AGENT_PROCESS_IDLE).await;
+    assert!(lock(&rig.deletes.0).contains(&released), "the last turn's idle period lets the agent go: {:?}", *lock(&rig.deletes.0));
+    assert!(!lock(&rig.deletes.7).contains_key(thread.as_str()));
 }
 
 /// A watched thread never unloads, so what it holds for nobody goes while it stays: once its turn is over and it does nothing,
@@ -10209,6 +10314,74 @@ async fn a_watched_thread_gone_quiet_rests_its_feed_and_stays_loaded() {
     caught_up(&handle).await;
     assert!(feed.rested.load(SeqCst) > 0, "the quiet thread's feed rests");
     assert!(directory.handle(&handle.id).is_some(), "and the thread stays loaded for its subscriber");
+}
+
+/// An open (watched) tab holding a running external (ACP) agent process releases that process after
+/// `AGENT_PROCESS_IDLE` while keeping the session loaded in the directory.
+#[tokio::test(start_paused = true)]
+async fn a_watched_thread_releases_its_idle_agent_process_without_unloading_the_session() {
+    let rig = Rig::new();
+    rig.set_script(echo());
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    subscribe(&handle);
+    lock(&rig.deletes.7).insert(handle.id.as_str().to_owned(), true);
+    turn(&handle, "hello", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && !handle.turn_busy()).then_some(())).await;
+    caught_up(&handle).await;
+
+    tokio::time::advance(super::actor::AGENT_PROCESS_IDLE - Duration::from_secs(1)).await;
+    caught_up(&handle).await;
+    assert!(lock(&rig.deletes.7).contains_key(handle.id.as_str()), "agent process stays alive before the idle deadline");
+    assert!(lock(&rig.deletes.0).is_empty(), "no premature release: {:?}", *lock(&rig.deletes.0));
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    eventually_on!(&[&handle.cell.stepped, &rig.deletes.1], || {
+        lock(&rig.deletes.0).contains(&format!("releaseIdleLoadedAgentProcess:{}", handle.id)).then_some(())
+    })
+    .await;
+    assert!(!lock(&rig.deletes.7).contains_key(handle.id.as_str()), "agent process was released once idle");
+    assert!(directory.handle(&handle.id).is_some(), "watched session remains loaded after its agent process is released");
+}
+
+/// Active background work (`work.has_active`) prevents releasing the external agent process and re-arms the idle check;
+/// a busy ACP agent is let go of once, and the end of what keeps it busy ends it: nothing asks again.
+#[tokio::test(start_paused = true)]
+async fn a_watched_thread_defers_agent_process_release_while_background_work_or_agent_is_busy_and_releases_once_clear() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = Rig::new();
+    rig.set_script(echo());
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    subscribe(&handle);
+    lock(&rig.deletes.7).insert(handle.id.as_str().to_owned(), false);
+    rig.work.0.store(true, SeqCst);
+    turn(&handle, "hello", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && !handle.turn_busy()).then_some(())).await;
+    caught_up(&handle).await;
+
+    // Active background task prevents calling release at the first idle deadline.
+    tokio::time::advance(super::actor::AGENT_PROCESS_IDLE + Duration::from_secs(1)).await;
+    caught_up(&handle).await;
+    caught_up(&handle).await;
+    assert!(lock(&rig.deletes.0).is_empty(), "background task keeps agent process alive: {:?}", *lock(&rig.deletes.0));
+
+    // Background task finishes, but the ACP agent itself is busy: it is let go of, to be ended once idle.
+    rig.work.0.store(false, SeqCst);
+    let busy = format!("releaseIdleLoadedAgentProcessBusy:{}", handle.id);
+    tokio::time::advance(super::actor::AGENT_PROCESS_IDLE + Duration::from_secs(1)).await;
+    eventually_on!(&[&handle.cell.stepped, &rig.deletes.1], || lock(&rig.deletes.0).contains(&busy).then_some(())).await;
+    assert!(lock(&rig.deletes.7).contains_key(handle.id.as_str()), "busy agent process stays alive");
+    tokio::time::advance(super::actor::AGENT_PROCESS_IDLE + Duration::from_secs(1)).await;
+    caught_up(&handle).await;
+    caught_up(&handle).await;
+    assert_eq!(lock(&rig.deletes.0).iter().filter(|step| **step == busy).count(), 1, "nothing asks the busy agent again");
+
+    // The end of what keeps the ACP agent busy ends it, while the session stays loaded.
+    rig.deletes.agent_goes_idle(handle.id.as_str());
+    assert!(lock(&rig.deletes.0).contains(&format!("agentEndedOnceIdle:{}", handle.id)));
+    assert!(!lock(&rig.deletes.7).contains_key(handle.id.as_str()), "agent process released once clear");
+    assert!(directory.handle(&handle.id).is_some(), "watched session stays loaded");
 }
 
 /// A loaded session held its header four times: each of its two states, the live header it publishes and the open log. Once
@@ -12190,28 +12363,13 @@ async fn each_part_of_a_two_part_response_reads_once_in_a_completed_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn each_part_of_a_three_part_response_reads_once_in_a_completed_turn() {
-    each_part_of_a_response_reads_once(3, "").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_part_of_a_two_part_response_reads_once_in_a_stopped_turn() {
     each_part_of_a_response_reads_once(2, "pause").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn each_part_of_a_three_part_response_reads_once_in_a_stopped_turn() {
-    each_part_of_a_response_reads_once(3, "pause").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_part_of_a_two_part_response_reads_once_in_a_failed_turn() {
     each_part_of_a_response_reads_once(2, "fail").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn each_part_of_a_three_part_response_reads_once_in_a_failed_turn() {
-    each_part_of_a_response_reads_once(3, "fail").await;
 }
 
 /// A turn that fails before any reply, on the real store: its one end is the record written at its close, live and

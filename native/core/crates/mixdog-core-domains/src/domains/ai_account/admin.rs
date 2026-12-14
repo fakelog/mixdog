@@ -240,6 +240,17 @@ async fn account_row(oauth: &Arc<dyn OAuthProvider>, row: &Account, now: i64, us
     out.insert("usage".into(), row.usage.as_ref().map_or(Value::Null, |u| serde_json::to_value(u).unwrap_or(Value::Null)));
     out.insert("blockedUntil".into(), account_blocked_until(row, "").filter(|t| *t != 0).map_or(Value::Null, |t| json!(t)));
     out.insert("limit".into(), limit);
+    out.insert("usageCap".into(), row.usage_cap.map_or(Value::Null, |cap| json!(cap)));
+    // The account stops at the cap the user set before any limit of the provider's own.
+    let uncapped = Account { usage_cap: None, ..row.clone() };
+    let cap_reached = mixdog_ai::accounts::policy::account_cap_reached(row, now) && account_limit(&uncapped, now, use_credits).is_none();
+    out.insert("capReached".into(), json!(cap_reached));
+    // What holds the account, model by model: a route reads which of these cover its own model.
+    let holds: Vec<Value> = mixdog_ai::accounts::policy::account_holds(row, now, use_credits)
+        .into_iter()
+        .map(|hold| json!({ "scope": hold.scope, "cap": hold.cap, "resetAt": hold.until }))
+        .collect();
+    out.insert("holds".into(), Value::Array(holds));
     if let Some(identity) = identity {
         out.insert("identity".into(), json!(identity));
     }
@@ -269,10 +280,23 @@ pub(crate) fn assert_login_options(options: &Value) -> Result<(), Failure> {
 pub(crate) fn parse_account_change(change: &Value) -> Result<AccountChange, Failure> {
     let type_error = |m: &str| Failure::type_error(m);
     let Some(map) = change.as_object() else { return Err(type_error("Invalid provider account change.")) };
-    if map.keys().any(|k| !["selectedId", "order", "auto", "policy", "useCredits", "rename"].contains(&k.as_str())) {
+    if map.keys().any(|k| !["selectedId", "order", "auto", "policy", "useCredits", "rename", "usageCap"].contains(&k.as_str())) {
         return Err(type_error("Invalid provider account change."));
     }
     let mut out = AccountChange::default();
+    if let Some(cap) = map.get("usageCap") {
+        let id = cap.get("id").and_then(Value::as_str);
+        // 100 (the far end of the handle) or null is no cap; anything else must be a 10-point step below it.
+        let percent = match cap.get("percent") {
+            Some(Value::Null) => Some(None),
+            Some(value) => value.as_f64().filter(|p| *p == 100.0).map(|_| None).or_else(|| value.as_f64().and_then(mixdog_ai::accounts::usage_cap).map(Some)),
+            None => None,
+        };
+        let (Some(id), Some(percent)) = (id, percent) else {
+            return Err(type_error("The usage cap must be 10 to 100 in steps of 10, or null."));
+        };
+        out.usage_cap = Some((id.to_owned(), percent));
+    }
     if let Some(rename) = map.get("rename") {
         let label = rename.get("label").and_then(Value::as_str);
         let Some(label) = label.filter(|l| !mixdog_js::js_trim(l).is_empty() && mixdog_js::utf16_len(l) <= 80) else {
@@ -375,6 +399,17 @@ mod vertex_tests {
     }
 }
 
+/// Measures each account's quota now (four at a time, errors ignored).
+async fn measure_accounts(usage: &Arc<OAuthUsage>, provider: &str, ids: &[String], force: bool) {
+    for chunk in ids.chunks(4) {
+        futures::future::join_all(chunk.iter().map(|id| {
+            let route = RouteInfo { provider: provider.to_owned(), model: String::new(), account_id: id.clone() };
+            async move { usage.fetch_snapshot(&route, force).await }
+        }))
+        .await;
+    }
+}
+
 fn vault_failure(error: mixdog_ai::registry::keys::VaultError) -> Failure {
     Failure::error(error.message)
 }
@@ -433,15 +468,8 @@ impl ProviderAdmin {
         }
         let (usage, sweeps, provider) = (self.oauth_usage.clone(), self.usage_sweeps.clone(), provider.to_owned());
         drop(mixdog_rt::spawn("account-usage-sweep", mixdog_rt::TaskClass::Work, async move {
-            for chunk in due.chunks(4) {
-                futures::future::join_all(chunk.iter().map(|id| {
-                    let route = RouteInfo { provider: provider.clone(), model: String::new(), account_id: id.clone() };
-                    let usage = usage.clone();
-                    // Not forced: a measurement that just failed is not repeated before its backoff ends.
-                    async move { usage.fetch_snapshot(&route, false).await }
-                }))
-                .await;
-            }
+            // Not forced: a measurement that just failed is not repeated before its backoff ends.
+            measure_accounts(&usage, &provider, &due, false).await;
             sweeps.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&provider);
         }));
     }
@@ -739,17 +767,6 @@ impl ProviderAdmin {
         self.list_provider_accounts(provider).await
     }
 
-    /// Measures each account's quota now (four at a time, errors ignored).
-    async fn measure_accounts(&self, provider: &str, ids: &[String], force: bool) {
-        for chunk in ids.chunks(4) {
-            futures::future::join_all(chunk.iter().map(|id| {
-                let route = RouteInfo { provider: provider.to_owned(), model: String::new(), account_id: id.clone() };
-                async move { self.oauth_usage.fetch_snapshot(&route, force).await }
-            }))
-            .await;
-        }
-    }
-
     pub async fn update_provider_accounts(&self, provider: &str, change: &Value) -> Result<Value, Failure> {
         // `{ refreshUsage: true }` re-measures every account now and changes nothing else.
         if change.get("refreshUsage") == Some(&Value::Bool(true)) && change.as_object().is_some_and(|c| c.len() == 1) {
@@ -759,7 +776,7 @@ impl ProviderAdmin {
                     .as_array()
                     .map(|rows| rows.iter().filter_map(|r| r["id"].as_str().map(str::to_owned)).collect())
                     .unwrap_or_default();
-                self.measure_accounts(provider, &ids, true).await;
+                measure_accounts(&self.oauth_usage, provider, &ids, true).await;
             }
             return self.list_provider_accounts(provider).await;
         }

@@ -43,10 +43,6 @@ pub trait RetryWait: Send + Sync {
     async fn wait(&self, delay: Duration);
 }
 
-// ---------------------------------------------------------------------------
-// Steering
-// ---------------------------------------------------------------------------
-
 /// Where in a round a drain happens. The host scopes which queues a drain may
 /// consume by stage.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -112,9 +108,10 @@ pub trait SteerSource: Send + Sync {
 
 /// Explicit skill selection (`prepareExplicitSkills`) for the turn's own prompt (`initial`) and for typed
 /// steering input, run before the next provider snapshot. Answers the skills that loaded, in selection order.
+/// `typed`: the message's record says a person typed it ([`AgentMessage::typed`]), so it is the user's own invocation.
 #[async_trait]
 pub trait SkillSelector: Send + Sync {
-    async fn select(&self, content: &Content, initial: bool, transcript: &mut Vec<AgentMessage>) -> Vec<String>;
+    async fn select(&self, content: &Content, initial: bool, typed: bool, transcript: &mut Vec<AgentMessage>) -> Vec<String>;
 
     /// `appendSkillUpdateNotices(outgoing, cwd)`: the notices owed for the skills whose bodies `transcript` holds,
     /// one per skill whose state (current, changed, unavailable) differs from the last one told. Asked once a turn,
@@ -123,10 +120,6 @@ pub trait SkillSelector: Send + Sync {
         Vec::new()
     }
 }
-
-// ---------------------------------------------------------------------------
-// Events
-// ---------------------------------------------------------------------------
 
 /// How a notice is shown (`tone: 'warn'` in Node's stage payload; anything else is `info`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -460,6 +453,14 @@ pub enum RunEvent {
         provisional: bool,
         replaces: Option<String>,
     },
+    /// What the row of a call whose provisional start was observed (`id`: that start's `call.id`) shows of its streaming
+    /// arguments: its subject fields read so far, bounded and redacted (`tool_args_preview.rs`), raised only when that
+    /// changed. Display only: execution, history and requests read the completed call (`ToolCallObserved` with
+    /// `provisional: false`).
+    ToolCallArgsPreview {
+        id: String,
+        preview: serde_json::Value,
+    },
     /// `onToolPhaseStarted` / `onToolPhaseCompleted` (`tool-phase.mjs:54`, `:95`): the batch's calls run once the
     /// assistant message that carries them is committed, and are all settled.
     ToolPhase(ToolPhase),
@@ -495,7 +496,7 @@ pub struct ToolBatch {
 pub struct ToolBatchCall {
     pub tool_call_id: String,
     pub tool_name: String,
-    /// For the tools that take several targets in one call (read, grep, glob, git, code_graph): the length of each array
+    /// For the tools that take several targets in one call (read, grep, glob, code_graph): the length of each array
     /// input the call gave, in the tool's field order; `None` for every other tool.
     pub array_lengths: Option<Vec<(String, usize)>>,
 }
@@ -564,10 +565,6 @@ pub trait RunObserver: Send + Sync {
     /// owner cannot withdraw would be shown twice.
     fn retract_text(&self, retraction: TextRetraction) -> Retracted;
 }
-
-// ---------------------------------------------------------------------------
-// Transcript
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ticket(pub u64);
@@ -652,10 +649,6 @@ pub trait TranscriptSink: Send + Sync {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Compaction
-// ---------------------------------------------------------------------------
-
 pub struct CompactRequest<'a> {
     pub messages: &'a [AgentMessage],
     pub budget_tokens: u64,
@@ -673,6 +666,8 @@ pub struct CompactRequest<'a> {
     /// Node `goalReminderText` (`latestUserPrefix`): the session's Goal and open todo snapshot the
     /// kept latest request carries; empty for none.
     pub latest_user_prefix: &'a str,
+    /// Where each billed summary request of the pass is entered as it is answered; `None` keeps none.
+    pub spent: Option<&'a SummarySpendLog>,
 }
 
 pub struct CompactOutput {
@@ -711,6 +706,43 @@ pub struct SummaryRouteUsed {
     pub forked: bool,
     /// Why the summary call stopped (`end_turn`, ...); `None` when the provider did not say.
     pub stop: Option<String>,
+}
+
+/// What one billed summary request spent, kept apart from the turn's chat requests: it may run on another route, under
+/// another cache policy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SummarySpend {
+    pub usage: Usage,
+    /// The convention of the adapter that sent the request.
+    pub input_excludes_cache: bool,
+    /// The route it was sent on (`forked`: a fork of the session's cached request); `None` when the summary's source
+    /// did not say.
+    pub route: Option<SummaryRouteUsed>,
+    /// The route's `fast` qualifier the request was sent with.
+    pub fast: bool,
+    /// The effort the request named; `None` when it took its session's (a fork, or a source that did not say).
+    pub effort: Option<String>,
+    /// The model the provider reported serving it; `None` when it named none.
+    pub response_model: Option<String>,
+    /// The `cacheStrategy` the request was sent with; `None` when unknown.
+    pub cache_strategy: Option<JsonValue>,
+    /// Whole milliseconds the request took.
+    pub duration_ms: Option<f64>,
+}
+
+/// The billed summary requests of a compaction pass, entered as each is answered: a pass that fails, or is dropped on
+/// a cancel, keeps what it already spent.
+#[derive(Debug, Default)]
+pub struct SummarySpendLog(std::sync::Mutex<Vec<SummarySpend>>);
+
+impl SummarySpendLog {
+    pub fn push(&self, spend: SummarySpend) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(spend);
+    }
+
+    pub fn take(&self) -> Vec<SummarySpend> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
 }
 
 impl CompactOutput {
@@ -833,10 +865,6 @@ pub struct SeatedRoute {
     pub header: serde_json::Map<String, JsonValue>,
     pub settings: crate::boundary::CompactSettings,
 }
-
-// ---------------------------------------------------------------------------
-// Routing, tools, guards
-// ---------------------------------------------------------------------------
 
 /// The next model of the session's fallback chain, taken after a provider
 /// error survived every retry.
@@ -1152,6 +1180,9 @@ pub trait ResultReuse: Send + Sync {
     /// Compaction replaced the transcript, so the tool results it held are no longer in context: a new read epoch
     /// (`resetReadStateAfterCompaction`).
     fn after_compaction(&self) {}
+    /// The results of `calls`, calls of model response `response`, reach the model as offload previews: what they showed
+    /// is not in context whole.
+    fn results_cut(&self, _response: u64, _calls: &[String]) {}
 }
 
 /// What a successful react call hit.
@@ -1385,6 +1416,13 @@ impl PolicyGate {
         }
     }
 
+    /// The session surface with the tools the user's settings switch off right now.
+    fn live_surface(&self) -> mixdog_tools::policy::SessionSurface {
+        let mut surface = self.session.surface();
+        surface.live_feature_denied = Some(self.session.live_setting_denied());
+        surface
+    }
+
     /// The session surface with the flags that depend on the called tool.
     fn surface_for(&self, name: &str) -> mixdog_tools::policy::SessionSurface {
         let mut surface = self.session.surface();
@@ -1393,11 +1431,37 @@ impl PolicyGate {
         surface.live_feature_denied = Some(self.session.live_setting_denied());
         surface
     }
+    /// Whether the session runs `name` with `args` from `cwd` without asking anyone
+    /// (`ToolPolicy::runs_unasked`); `Err` is the refusal the model is shown.
+    pub async fn runs_unasked(&self, call_id: &str, name: &str, args: JsonValue, cwd: &std::path::Path) -> Result<(), String> {
+        let facts = self.session.facts().await;
+        let surface = self.live_surface();
+        let call_id = ToolCallId::from(call_id);
+        self.policy
+            .runs_unasked(mixdog_tools::policy::AuthorizeRequest {
+                call_id: &call_id,
+                thread_id: &self.thread_id,
+                name,
+                args,
+                cwd,
+                facts: &facts,
+                surface: &surface,
+                schema_name: None,
+                settings: self.session.settings(),
+                account: None,
+                session_grants: &self.grants,
+                tools: self.tools.as_ref(),
+                approvals: &self.approvals,
+                cancel: &self.cancel,
+            })
+            .await
+            .map_err(|error| error.message_for_model)
+    }
+
     /// Runs `policy.authorize_with_accounts` against an already-fetched `facts` snapshot so
     /// decisions that inspect `facts` before authorizing never see a second, drifted snapshot.
     async fn check_call_with_facts(&self, call_id: &str, call: &GateCall, facts: &mixdog_tools::policy::SessionFacts) -> GateDecision {
-        let mut surface = self.session.surface();
-        surface.live_feature_denied = Some(self.session.live_setting_denied());
+        let surface = self.live_surface();
         let call_id = ToolCallId::from(call_id);
         let authorized = self
             .policy

@@ -26,6 +26,9 @@ pub trait RunningWork: Send + Sync {
     fn running(&self, session_id: &str, surface: &str, awaited_only: bool) -> Vec<RunningTask>;
 }
 
+/// The surfaces a session waits on, each with its `awaited_only`: a detached shell job wakes nobody.
+const AWAITED_SURFACES: [(&str, bool); 3] = [("agent", false), ("tool", false), ("shell", true)];
+
 /// Whether the session waits on work that will wake it: an agent it started is still running, a call of its tools that
 /// went on in the background is, or a background shell job it started is, for as long as it runs: a question the user asks
 /// meanwhile does not end the wait.
@@ -34,7 +37,12 @@ pub async fn awaiting_background_work(work: &dyn RunningWork, session_id: &str) 
     if id.is_empty() {
         return false;
     }
-    work.has_active(id, "agent", false).await || work.has_active(id, "tool", false).await || work.has_active(id, "shell", true).await
+    for (surface, awaited_only) in AWAITED_SURFACES {
+        if work.has_active(id, surface, awaited_only).await {
+            return true;
+        }
+    }
+    false
 }
 
 /// The tasks [`awaiting_background_work`] waits on, one by one.
@@ -43,7 +51,7 @@ pub fn background_tasks(work: &dyn RunningWork, session_id: &str) -> Vec<Running
     if id.is_empty() {
         return Vec::new();
     }
-    [("agent", false), ("tool", false), ("shell", true)].into_iter().flat_map(|(surface, awaited_only)| work.running(id, surface, awaited_only)).collect()
+    AWAITED_SURFACES.into_iter().flat_map(|(surface, awaited_only)| work.running(id, surface, awaited_only)).collect()
 }
 
 /// What the guards read, from the session's own stores.
@@ -128,11 +136,10 @@ pub fn is_shell_tool(name: &str) -> bool {
     matches!(strip_mcp(name), "shell" | "bash_session")
 }
 
-/// `_isGitMutationTool`: an unknown github action counts as a mutation.
+/// `_isGitMutationTool`: a `worktree` call that changes anything.
 pub fn is_git_mutation(name: &str, args: &JsonValue) -> bool {
     match strip_mcp(name).to_lowercase().as_str() {
-        "git" => mixdog_tools::git::git_call_mutates(args),
-        "github" => mixdog_tools::github::github_call_mutates(args),
+        "worktree" => mixdog_tools::git::worktree_call_mutates(args),
         _ => false,
     }
 }
@@ -143,7 +150,7 @@ fn is_agent_work(name: &str, args: &JsonValue) -> bool {
 }
 
 /// `_isMutationTool(name, args) || _isShellTool(name)`: the work a todo list tracks — file
-/// edits, command execution, mutating git/github requests and delegated agent work.
+/// edits, command execution, managed-worktree changes and delegated agent work.
 pub fn is_mutating_call(name: &str, args: &JsonValue) -> bool {
     let lowered = strip_mcp(name).to_lowercase();
     lowered == "apply_patch" || lowered == "edit" || is_git_mutation(name, args) || is_shell_tool(name) || is_agent_work(name, args)

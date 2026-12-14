@@ -359,7 +359,16 @@ impl Tool for CloseTodos {
 }
 
 async fn with_todos(h: &Harness, list: &Arc<List>, tools: Vec<Arc<dyn Tool>>) -> Run {
-    let guards = TodoGuards::new(list.clone(), false);
+    todo_run(h, list, tools, false).await
+}
+
+/// A delegated agent's run: its owner receives its last report.
+async fn with_agent_todos(h: &Harness, list: &Arc<List>, tools: Vec<Arc<dyn Tool>>) -> Run {
+    todo_run(h, list, tools, true).await
+}
+
+async fn todo_run(h: &Harness, list: &Arc<List>, tools: Vec<Arc<dyn Tool>>, agent: bool) -> Run {
+    let guards = TodoGuards::new(list.clone(), false).delegated(agent);
     guards.start_turn(true).await;
     let mut env = h.run_env();
     env.guards = Arc::new(guards);
@@ -368,7 +377,7 @@ async fn with_todos(h: &Harness, list: &Arc<List>, tools: Vec<Arc<dyn Tool>>) ->
         env,
         h.cancel.clone(),
         h.provider.clone(),
-        ToolSet::with_builtins(tools, names),
+        ToolSet::with_builtins(tools, names).for_agent(agent),
         h.tool_env(),
         config(),
         vec![AgentMessage::user("go")],
@@ -406,6 +415,56 @@ async fn a_report_followed_only_by_closing_its_todos_is_delivered_with_the_closi
     ]);
     let output = finish(with_todos(&h, &list, vec![todo_tool(&list)]).await).await;
     assert_eq!(report_of(&output), "Status: done. Full report.\n\nEvery step is closed; the report above is unchanged.");
+}
+
+#[tokio::test]
+async fn a_report_after_closing_its_todos_replaces_the_report_the_reminder_cut_short() {
+    let list = List::open(&["First", "Second"]);
+    let h = Harness::new(vec![
+        turn(vec![text("Status: done. Full report."), done(StopReason::EndTurn)]),
+        turn(vec![call("c1", "todo", json!({})), done(StopReason::ToolUse)]),
+        turn(vec![text("Status: done. Full report, todos settled."), done(StopReason::EndTurn)]),
+    ]);
+    let output = finish(with_agent_todos(&h, &list, vec![todo_tool(&list)]).await).await;
+    assert_eq!(report_of(&output), "Status: done. Full report, todos settled.");
+}
+
+#[tokio::test]
+async fn an_empty_end_after_a_second_reminded_report_delivers_that_report_alone() {
+    let list = List::open(&["First"]);
+    let h = Harness::new(vec![
+        turn(vec![text("Status: partial. First report."), done(StopReason::EndTurn)]),
+        turn(vec![call("c1", "echo", json!({})), done(StopReason::ToolUse)]),
+        turn(vec![text("Status: done. Second report."), done(StopReason::EndTurn)]),
+        turn(vec![call("c2", "todo", json!({})), done(StopReason::ToolUse)]),
+        turn(vec![done(StopReason::EndTurn)]),
+    ]);
+    let output = finish(with_agent_todos(&h, &list, vec![todo_tool(&list), Echo::tool()]).await).await;
+    assert_eq!(report_of(&output).trim(), "Status: done. Second report.");
+}
+
+#[tokio::test]
+async fn an_agents_text_beside_its_todo_settle_is_left_out_of_the_report_that_replaces_the_reminded_one() {
+    let list = List::open(&["First"]);
+    let h = Harness::new(vec![
+        turn(vec![text("Status: done. Report A."), done(StopReason::EndTurn)]),
+        turn(vec![text("Closing todos."), call("c1", "todo", json!({})), done(StopReason::ToolUse)]),
+        turn(vec![text("Status: done. Report B."), done(StopReason::EndTurn)]),
+    ]);
+    let output = finish(with_agent_todos(&h, &list, vec![todo_tool(&list)]).await).await;
+    assert_eq!(report_of(&output), "Status: done. Report B.");
+}
+
+#[tokio::test]
+async fn an_agents_text_beside_its_todo_settle_follows_the_reminded_report_that_stands() {
+    let list = List::open(&["First"]);
+    let h = Harness::new(vec![
+        turn(vec![text("Status: done. Report A."), done(StopReason::EndTurn)]),
+        turn(vec![text("Closing todos."), call("c1", "todo", json!({})), done(StopReason::ToolUse)]),
+        turn(vec![done(StopReason::EndTurn)]),
+    ]);
+    let output = finish(with_agent_todos(&h, &list, vec![todo_tool(&list)]).await).await;
+    assert_eq!(report_of(&output).trim(), "Status: done. Report A.\n\nClosing todos.");
 }
 
 #[tokio::test]
@@ -527,8 +586,8 @@ async fn a_capped_turn_that_keeps_calling_tools_after_it_was_told_to_reply_ends_
     cfg.limits = Some(TurnLimits { max_tool_calls: Some(1), ..TurnLimits::default() });
     let output = finish(h.run(cfg, vec![Echo::tool()], vec![AgentMessage::user("go")])).await;
     assert_eq!(h.provider.requests().len(), 2, "the turn ends on the overrunning batch");
-    // The total counts every call the model issued, the one answered unrun included (three rounds of three calls under a cap
-    // of eight total nine).
+    // The total counts every call the model issued, the one answered unrun included (two rounds of one call under a cap
+    // of one total two).
     assert_eq!(output.tool_calls_total, 2);
     let dumped = dump(&output.transcript);
     assert_eq!(dumped.iter().filter(|line| line.starts_with("tool#c1(Normal)")).count(), 1, "the first call ran");
@@ -931,23 +990,23 @@ async fn a_read_streamed_after_the_write_before_it_settled_starts_at_once_and_ru
     assert_eq!(*reads.borrow(), 1, "the read ran once");
 }
 
-/// A tool with writing calls of its own (`readOnlyHint` unset), as `github` and `todo` are. Its calls whose arguments name a
+/// A tool with writing calls of its own (`readOnlyHint` unset), as `worktree` and `todo` are. Its calls whose arguments name a
 /// reading operation run beside each other, in a capped turn too; a read after a write of the tool, streamed or capped,
 /// reads what the write left.
 #[tokio::test]
 async fn calls_that_read_by_their_arguments_run_together_and_after_the_write_before_them() {
     let (log, (tick, _)) = (Arc::new(Mutex::new(Vec::new())), watch::channel(0usize));
     let (open, gate) = watch::channel(false);
-    let mut github = Logged::new("github", &log, &tick);
-    github.hold = Some(("v1".into(), gate));
-    let view = |id: &str, number: u64| call(id, "github", json!({ "action": "issue.view", "number": number, "k": id }));
+    let mut worktree = Logged::new("worktree", &log, &tick);
+    worktree.hold = Some(("v1".into(), gate));
+    let view = |id: &str, repository: u64| call(id, "worktree", json!({ "action": "list", "repository": format!("r{repository}"), "k": id }));
     let h = Harness::new(vec![
         turn(vec![view("v1", 1), view("v2", 2), view("v3", 3), done(StopReason::ToolUse)]),
         turn(vec![text("fin"), done(StopReason::EndTurn)]),
     ]);
     let mut cfg = config();
     cfg.limits = Some(TurnLimits { max_tool_calls: Some(10), ..TurnLimits::default() });
-    let run = tokio::spawn(finish(h.run(cfg, vec![Arc::new(github)], vec![AgentMessage::user("go")])));
+    let run = tokio::spawn(finish(h.run(cfg, vec![Arc::new(worktree)], vec![AgentMessage::user("go")])));
     let together = tokio::time::timeout(Duration::from_secs(30), tick.subscribe().wait_for(|n| *n >= 3)).await.is_ok();
     open.send_replace(true);
     run.await.unwrap();

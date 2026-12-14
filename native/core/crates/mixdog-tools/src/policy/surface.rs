@@ -33,10 +33,14 @@ pub const AGENT_DENIED_TOOLS: [&str; 4] = ["agent", "ask_user", "handoff_user", 
 /// tool as one that writes files.
 pub const FILE_WRITE_GROUP: &str = "fs-write";
 
+fn writes_files(spec: &ToolSpec) -> bool {
+    spec.exclusive_with.iter().any(|group| group.0 == FILE_WRITE_GROUP)
+}
+
 /// The own names of the tools of `pool` that write files (those of the [`FILE_WRITE_GROUP`]). A call by one of their
 /// aliases is judged by the name of the tool it resolves to ([`SessionSurface::refusal_for_tool`]).
 pub fn file_write_tool_names(pool: &[Arc<dyn Tool>]) -> Vec<String> {
-    pool.iter().filter(|tool| tool.spec().exclusive_with.iter().any(|group| group.0 == FILE_WRITE_GROUP)).map(|tool| tool.spec().name.clone()).collect()
+    pool.iter().filter(|tool| writes_files(tool.spec())).map(|tool| tool.spec().name.clone()).collect()
 }
 
 /// Skill-list plumbing that runs in any read-only session.
@@ -78,8 +82,7 @@ fn tool_mode_resolved(spec: Option<&Value>) -> bool {
 
 /// Node's `SETTING_GATED_TOOL_NAMES` (`builtin-features.mjs`): the tools a user setting turns off. The desktop-bridge tools
 /// (`browser`, `browser_devtools`, `computer`, `terminal`) are gated by bridge presence, not by this list, and `react` answers for itself.
-pub const SETTING_GATED_TOOL_NAMES: [&str; 11] =
-    ["web_search", "web_fetch", "memory", "recall", "git", "github", "office", "media", "tidy", "visualize", "explore"];
+pub const SETTING_GATED_TOOL_NAMES: [&str; 10] = ["web_search", "web_fetch", "memory", "recall", "worktree", "office", "media", "tidy", "visualize", "explore"];
 
 /// `settingDisabledIn`'s gate name for `name`: `web_fetch` keeps its gate under the transports it is routed to
 /// (`local_fetch`, `image_fetch`); `None` when no setting gates the tool.
@@ -216,7 +219,7 @@ impl SessionSurface {
         if let Some(denied) = std::iter::once(schema).chain(tool.map(|spec| spec.name.as_str())).find(|candidate| listed(&self.disallowed, candidate)) {
             // No setting switches a file-writing tool off: a session without one runs as an agent whose definition
             // allows no file edits.
-            let writes_files = tool.is_some_and(|spec| spec.name == denied && spec.exclusive_with.iter().any(|group| group.0 == FILE_WRITE_GROUP));
+            let writes_files = tool.is_some_and(|spec| spec.name == denied && writes_files(spec));
             return Some(if writes_files {
                 refused(
                     "agent-no-file-edits",
@@ -371,6 +374,27 @@ mod tests {
         assert_eq!(surface.deferred_call_refusal("todo", &read_only), None);
         let full = SessionSurface { mode_readonly: false, ..surface };
         assert_eq!(full.deferred_call_refusal("edit", &ToolAnnotations::default()), None);
+    }
+
+    /// An `op` is a call of `edit`: a session or a workflow denying `edit` and a read-only session refuse every op.
+    #[test]
+    fn every_edit_op_is_refused_where_edit_is() {
+        let spec = crate::fs::EditTool::new().spec().clone();
+        let header = |value: Value| SessionSurface::from_header(value.as_object().expect("object"), Vec::new());
+        let sessions = [
+            header(serde_json::json!({ "disallowedTools": ["edit"] })),
+            header(serde_json::json!({ "workflowOverlay": { "deniedTools": ["edit"], "workflow": { "name": "plan" } } })),
+            SessionSurface { readonly: true, active_tools: names(&["read"]), ..SessionSurface::default() },
+        ];
+        for args in [
+            serde_json::json!({ "file_path": "a.txt", "op": "delete" }),
+            serde_json::json!({ "file_path": "a.txt", "op": "move", "to": "b.txt" }),
+            serde_json::json!({ "file_path": "a.txt", "op": "overwrite", "new_string": "x" }),
+        ] {
+            for session in &sessions {
+                assert!(session.refusal_for_tool("edit", None, &args, Some(&spec)).is_some(), "{args}");
+            }
+        }
     }
 
     fn names(items: &[&str]) -> Vec<String> {

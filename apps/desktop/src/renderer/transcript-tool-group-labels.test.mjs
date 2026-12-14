@@ -100,6 +100,15 @@ const CASES = [
     ['워크트리 관리', '워크트리 관리'],
   ],
   [
+    'worktree tool operations join the old git worktree unit',
+    [
+      finished('worktree', { action: 'snapshot' }, 'wt1'),
+      finished('git', { action: 'worktree', worktree_action: 'enter' }, 'wt2'),
+    ],
+    ['Worktree management ×2', 'Worktree management ×2'],
+    ['워크트리 관리 2회', '워크트리 관리 2회'],
+  ],
+  [
     'session create is not a project check',
     [finished('session', { action: 'create', project: 'mixdog', title: 'UI 테스트', worktree: { mode: 'branch' } })],
     ['Session creation', 'Session creation'],
@@ -348,7 +357,6 @@ for (const [name, items, en, ko] of CASES) {
   });
 }
 
-// One call of each kind whose failure or stop, or whose row verb, used to change its wording.
 const ONE_LINE_CALLS = [
   ['read', { file_path: 'a.ts' }],
   ['view_image', { path: 'a.png' }],
