@@ -92,6 +92,10 @@ export function createSettingsApi(ctx: DirectContext): SettingsApi {
     subscribeProviderModelsChanged: (listener) => announced(PROVIDER_MODELS_EVENT, listener),
     setNotificationVolume: async (volume) => op('updateNotificationVolume', [requiredNotificationVolume(volume)]),
     setBotHandoffLimit: async (limit) => op('updateBotHandoffLimit', [requiredBotHandoffLimit(limit)]),
+    setMemoryEmbedding: (selection) =>
+      withDirectErrors(
+        ctx.call('config/value/write', { path: 'desktop.memoryEmbedding', value: selection ?? 'local' }).then(() => undefined)
+      ),
     setSessionRetention: async (key, days) => {
       const setting = requiredSessionRetentionSetting(key, days);
       return op('updateSessionRetention', [setting.key, setting.days]);

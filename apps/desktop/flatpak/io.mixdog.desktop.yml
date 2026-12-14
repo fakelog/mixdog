@@ -1,0 +1,44 @@
+app-id: io.mixdog.desktop
+runtime: org.freedesktop.Sdk
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+base: org.electronjs.Electron2.BaseApp
+base-version: '25.08'
+command: mixdog
+separate-locales: false
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=dri
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.secrets
+modules:
+  - name: mixdog
+    buildsystem: simple
+    build-options:
+      no-debuginfo: true
+      strip: false
+    build-commands:
+      - bash install-mixdog.sh
+    sources:
+      - type: file
+        only-arches: [x86_64]
+        url: https://github.com/tribgames/mixdog/releases/download/v1.5.5/mixdog-desktop-linux-amd64.deb
+        sha256: c7ea4bfac501c3a5b234152927cf53fd43e14a3accbea02c5bf448a9b03cccb4
+        dest-filename: mixdog.deb
+      - type: file
+        only-arches: [aarch64]
+        url: https://github.com/tribgames/mixdog/releases/download/v1.5.5/mixdog-desktop-linux-arm64.deb
+        sha256: c9adcee6420c0574d4da8c550aee2531c6aff71e245466341e70f89146de3d54
+        dest-filename: mixdog.deb
+      - type: file
+        path: install-mixdog.sh
+      - type: file
+        path: mixdog
+      - type: file
+        path: io.mixdog.desktop.desktop
+      - type: file
+        path: io.mixdog.desktop.metainfo.xml

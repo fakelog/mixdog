@@ -85,6 +85,10 @@ export function acpAgentWords(agent: AcpAgentStatus): { status: string; tone: Ex
     case 'signedOut': {
       let description = t('Sign in to {{name}} in a terminal, then check again.', values);
       if (agent.canSignIn) description = t('Sign in to use {{name}} here.', values);
+      else if (agent.provider === 'acp-minimax-code')
+        description = t('Run {{command}} in a terminal to sign in, then check again.', {
+          command: 'mcode login --region global',
+        });
       else if (agent.command) description = t('Run {{command}} in a terminal to sign in, then check again.', values);
       return { status: t('Signed out'), tone: 'warn', description };
     }

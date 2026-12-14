@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.mixdog.desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>Mixdog</name>
+  <summary>Desktop coding agent</summary>
+  <description>
+    <p>Mixdog lets you work on a codebase with a lead model that plans tasks and delegates search, edits, and review to helper models.</p>
+  </description>
+  <launchable type="desktop-id">io.mixdog.desktop.desktop</launchable>
+  <url type="homepage">https://mixdog.ai/</url>
+  <url type="bugtracker">https://github.com/tribgames/mixdog/issues</url>
+  <developer id="ai.mixdog">
+    <name>Mixdog</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="1.5.5" date="2026-12-09">
+      <url>https://github.com/tribgames/mixdog/releases/tag/v1.5.5</url>
+    </release>
+  </releases>
+</component>

@@ -207,7 +207,8 @@ pub struct RecallEmbedder {
 
 impl RecallEmbedder {
     pub fn new(provider: Arc<EmbeddingProvider>, secondary: bool) -> Self {
-        Self { provider, can_compute: crate::tool_state::onnx_runtime_supported() && !secondary, db: None }
+        let can_compute = provider.supported() && !secondary;
+        Self { provider, can_compute, db: None }
     }
 
     pub(crate) fn with_schema(mut self, db: crate::memory::pg::db::Db) -> Self {

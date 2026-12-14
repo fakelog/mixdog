@@ -66,6 +66,8 @@ pub struct MemoryBoot {
     pub embedder: Option<Arc<EmbeddingProvider>>,
     /// The main config's `embedding.provider`; part of the stored model identity.
     pub embedding_provider: Option<String>,
+    /// An explicit switch to local embeddings prepares the model before reindexing.
+    pub install_local_embeddings: bool,
     pub flags: RuntimeFlags,
     pub progress: Option<ProgressSink>,
     /// The process's one sensitive-value store: the search copy and the session turns share it.
@@ -362,6 +364,7 @@ pub struct MemoryStack {
     /// Told when an opening ends, however it ends: the first-start notice of the database goes then, once `initdb` and the postmaster are behind it.
     opening_ended: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     flags: RuntimeFlags,
+    install_local_embeddings: bool,
     memory_db: Db,
     memory: Arc<LocalMemory>,
     search: Arc<SessionSearchIngest>,
@@ -479,6 +482,7 @@ impl MemoryStack {
             pg_runtime,
             embedder,
             embedding_provider,
+            install_local_embeddings,
             flags,
             progress,
             sensitive,
@@ -494,7 +498,10 @@ impl MemoryStack {
             Some(provider) => (provider.model_id().to_owned(), provider.dtype().map(str::to_owned)),
             None => (DEFAULT_MODEL_ID.to_owned(), None),
         };
-        let identity = config::identity(embedding_provider.as_deref(), &model_id, dtype.as_deref());
+        let identity = embedder
+            .as_ref()
+            .and_then(|provider| provider.remote_identity())
+            .unwrap_or_else(|| config::identity(embedding_provider.as_deref(), &model_id, dtype.as_deref()));
         let runtime = embedder.clone().map(|provider| MemoryRuntime::new(provider, flags, progress));
         let scope = Scope::new();
         let built = Arc::new_cyclic(|me: &std::sync::Weak<MemoryStack>| {
@@ -586,6 +593,7 @@ impl MemoryStack {
                 trace: std::sync::OnceLock::new(),
                 opening_ended: std::sync::OnceLock::new(),
                 flags,
+                install_local_embeddings,
                 memory_db,
                 memory,
                 search,
@@ -838,7 +846,11 @@ impl MemoryStack {
                         Db::open(&cluster, Schema::Memory, self.scope.clone()).await
                     },
                     async {
-                        let dims = resolve_dims(&self.data_dir, self.lane, &self.identity, &self.model_id).await;
+                        let dims = if self.embedder.as_ref().is_some_and(|provider| provider.is_remote()) {
+                            None
+                        } else {
+                            resolve_dims(&self.data_dir, self.lane, &self.identity, &self.model_id).await
+                        };
                         #[cfg(test)]
                         crate::memory::lifecycle::fences::pass("dims-resolved").await;
                         dims
@@ -940,7 +952,14 @@ impl MemoryStack {
                 }
             });
         }
-        if self.embedder.is_some() {
+        if self.install_local_embeddings
+            && let Some(runtime) = &self.runtime
+            && let Err(error) = runtime.install_model(&self.cancel).await
+        {
+            tracing::warn!(%error, "could not prepare the local memory embedding model");
+            return;
+        }
+        if !self.cancel.is_cancelled() && self.embedder.is_some() {
             self.reindex.start(self.embed_flush.clone(), self.flags.secondary);
         }
     }

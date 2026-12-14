@@ -270,7 +270,7 @@ pub fn tool_module_settings(doc: &Doc, external: &External, env: Env<'_>) -> Val
             "enabled": active("memory"),
             "installed": installed("memory"),
             "info": external.embedding_info,
-            "semanticSearchSupported": onnx,
+            "semanticSearchSupported": onnx || external.embedding_info["device"] == "remote",
         },
         "git": git,
         "office": { "enabled": active("office"), "installed": installed("office") },

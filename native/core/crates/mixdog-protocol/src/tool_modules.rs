@@ -82,6 +82,9 @@ pub struct GitModule {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
 pub struct EmbeddingInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub provider: Option<String>,
     pub model: String,
     pub dtype: Option<String>,
     #[cfg_attr(feature = "codegen", ts(type = "number | null"))]
@@ -92,6 +95,14 @@ pub struct EmbeddingInfo {
     pub supported: bool,
 }
 
+/// The provider model selected in settings and applied at the next start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+pub struct MemoryEmbeddingSelection {
+    pub provider: String,
+    pub model: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -100,6 +111,9 @@ pub struct MemoryModule {
     pub installed: bool,
     pub info: EmbeddingInfo,
     pub semantic_search_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub embedding_selection: Option<MemoryEmbeddingSelection>,
 }
 
 /// The auto-effort judge model card (`effortJudgeInfo`).

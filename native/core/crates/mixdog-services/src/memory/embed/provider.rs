@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::memory::embed::config::{self, InputType};
 use crate::memory::embed::engine::{EmbedConfig, VectorCache};
 use crate::memory::embed::host::{Embedder, Lifecycle};
+use crate::memory::embed::remote::RemoteEmbedding;
 use crate::memory::embed::{compress, install};
 use crate::model_host::WaitError;
 use crate::model_install::{InstallError, ProgressSink};
@@ -130,8 +131,13 @@ fn retire_cell(cell: &mut Loaded) {
     *cell = Loaded::default();
 }
 
+enum Backend {
+    Local(EmbedConfig),
+    Remote(RemoteEmbedding),
+}
+
 pub struct EmbeddingProvider {
-    config: EmbedConfig,
+    backend: Backend,
     hub: String,
     /// The load, shared by every caller; a failure is retried on the next request. Shared with the task that runs
     /// it, so a recall that stops waiting does not end it; a dispose puts a fresh cell in its place.
@@ -205,8 +211,16 @@ impl EmbeddingProvider {
 
     /// `tick` is bumped whenever `info()` may have changed.
     pub fn with_tick(config: EmbedConfig, tick: StateTick) -> Self {
+        Self::with_backend(Backend::Local(config), tick)
+    }
+
+    pub fn remote(remote: RemoteEmbedding, tick: StateTick) -> Self {
+        Self::with_backend(Backend::Remote(remote), tick)
+    }
+
+    fn with_backend(backend: Backend, tick: StateTick) -> Self {
         Self {
-            config,
+            backend,
             hub: install::HUB.to_owned(),
             loaded: std::sync::Mutex::default(),
             demand: std::sync::Mutex::new(0),
@@ -229,13 +243,25 @@ impl EmbeddingProvider {
 
     /// `getEmbeddingInfo()`: metadata only, never loads the model.
     pub fn info(&self) -> Value {
-        let model = js_trim(&self.config.model_id);
+        let measured = self.measured_dims.load(std::sync::atomic::Ordering::Acquire);
+        let measured = (measured != 0).then_some(measured);
+        if let Backend::Remote(remote) = &self.backend {
+            return json!({
+                "provider": remote.selection.provider,
+                "model": remote.selection.model,
+                "dtype": null,
+                "dimensions": measured,
+                "device": "remote",
+                "engine": "API",
+                "supported": true,
+            });
+        }
+        let model = js_trim(self.model_id());
         // `cachedDims || getKnownDimsForCurrentModel()`: the measured value once loaded.
         let current = self.current();
         let device = current.get().and_then(|m| m.as_ref().ok()).filter(|m| m.alive()).map_or("", Embedder::device);
-        let measured = self.measured_dims.load(std::sync::atomic::Ordering::Acquire);
-        let dims = (measured != 0).then_some(measured).or_else(|| config::known_dims(model));
-        info_of(model, self.config.dtype.as_deref(), dims, device)
+        let dims = measured.or_else(|| config::known_dims(model));
+        info_of(model, self.dtype(), dims, device)
     }
 
     /// An install is running or waiting for its turn.
@@ -251,12 +277,33 @@ impl EmbeddingProvider {
     }
     /// `getEmbeddingModelId()`.
     pub fn model_id(&self) -> &str {
-        &self.config.model_id
+        match &self.backend {
+            Backend::Local(config) => &config.model_id,
+            Backend::Remote(remote) => &remote.selection.model,
+        }
     }
 
     /// The configured dtype (`None` = the model's default), as `config::identity` takes it.
     pub fn dtype(&self) -> Option<&str> {
-        self.config.dtype.as_deref()
+        match &self.backend {
+            Backend::Local(config) => config.dtype.as_deref(),
+            Backend::Remote(_) => None,
+        }
+    }
+
+    pub fn remote_identity(&self) -> Option<Value> {
+        match &self.backend {
+            Backend::Remote(remote) => Some(remote.identity()),
+            Backend::Local(_) => None,
+        }
+    }
+
+    pub fn supported(&self) -> bool {
+        self.is_remote() || onnx_runtime_supported()
+    }
+
+    pub(crate) fn is_remote(&self) -> bool {
+        matches!(self.backend, Backend::Remote(_))
     }
 
     /// Fetch models from another host (tests).
@@ -267,7 +314,10 @@ impl EmbeddingProvider {
 
     /// Whether the model files are present and undamaged, read on the config's lane.
     pub async fn is_installed(&self) -> Result<bool, InstallError> {
-        Ok(install::missing_on(&self.config).await?.is_none())
+        match &self.backend {
+            Backend::Local(config) => Ok(install::missing_on(config).await?.is_none()),
+            Backend::Remote(_) => Ok(true),
+        }
     }
 
     pub fn is_ready(&self) -> bool {
@@ -290,6 +340,7 @@ impl EmbeddingProvider {
     /// Loads the model, once however many callers ask. `Ok(None)` when it is
     /// not installed; `Err` is this host's load failure.
     pub(crate) async fn warmup(&self) -> Result<Option<Embedder>, String> {
+        let Backend::Local(config) = &self.backend else { return Ok(None) };
         loop {
             let stopping = {
                 let mut cell = locked(&self.loaded);
@@ -328,7 +379,7 @@ impl EmbeddingProvider {
             }
         }
         let _launched = Launched(&self.restarts);
-        self.load_future().await.map(Some)
+        self.load_future(config.clone()).await.map(Some)
     }
 
     #[cfg(test)]
@@ -369,9 +420,9 @@ impl EmbeddingProvider {
     }
 
     /// The shared load, as an owned future a task can run to its end.
-    fn load_future(&self) -> impl Future<Output = Result<Embedder, String>> + Send + 'static {
+    fn load_future(&self, config: EmbedConfig) -> impl Future<Output = Result<Embedder, String>> + Send + 'static {
         let loaded = self.current();
-        let (load, config, tick, compact) = (self.load.clone(), self.config.clone(), self.tick.clone(), self.compact.clone());
+        let (load, tick, compact) = (self.load.clone(), self.tick.clone(), self.compact.clone());
         let started = self.compress_started.clone();
         async move {
             loaded
@@ -402,7 +453,10 @@ impl EmbeddingProvider {
     }
 
     pub(crate) fn admit_query(self: &Arc<Self>, text: &str) -> (bool, QueryFuture) {
-        let key = config::prepare_input(text, InputType::Query, self.model_id());
+        let key = match &self.backend {
+            Backend::Local(config) => config::prepare_input(text, InputType::Query, &config.model_id),
+            Backend::Remote(remote) => remote.prepare(text).to_owned(),
+        };
         if key.is_empty() {
             return (false, Box::pin(async { Ok(None) }));
         }
@@ -452,17 +506,24 @@ impl EmbeddingProvider {
         // dropping its wait cannot retire a child with a pipe exchange still in flight.
         let result = mixdog_rt::spawn("embedding-demand", mixdog_rt::TaskClass::Work, async move {
             let provider = &demand.0;
-            let model = match match ready {
-                Some(model) => Some(model),
-                None => provider.warmup().await?,
-            } {
-                Some(model) => model,
-                None if query_key.is_some() => return Ok(Vec::new()),
-                None => return Err("embedding model is not installed".to_owned()),
+            let vectors = if let Backend::Remote(remote) = &provider.backend {
+                remote.embed(&texts, kind).await?
+            } else {
+                let model = match match ready {
+                    Some(model) => Some(model),
+                    None => provider.warmup().await?,
+                } {
+                    Some(model) => model,
+                    None if query_key.is_some() => return Ok(Vec::new()),
+                    None => return Err("embedding model is not installed".to_owned()),
+                };
+                model.embed_batch(&texts, kind).await.map_err(|e| e.message())?
             };
-            let vectors = model.embed_batch(&texts, kind).await.map_err(|e| e.message())?;
             if let Some(vector) = vectors.iter().find(|v| !v.is_empty()) {
-                provider.measured_dims.store(vector.len(), std::sync::atomic::Ordering::Release);
+                let old = provider.measured_dims.swap(vector.len(), std::sync::atomic::Ordering::AcqRel);
+                if provider.is_remote() && old != vector.len() {
+                    provider.tick.bump();
+                }
                 if let Some(key) = query_key {
                     locked(&provider.query_cache).insert(key, vector.clone());
                 }
@@ -483,6 +544,7 @@ impl EmbeddingProvider {
     /// arrive. A model that is already loaded keeps its files. Needs no timer:
     /// bytes arriving drive it, and `cancel` ends it.
     pub async fn install(&self, progress: Option<&ProgressSink>, cancel: &CancellationToken) -> Result<(), InstallError> {
+        let Backend::Local(config) = &self.backend else { return Ok(()) };
         let outcome = self
             .installing
             .run(cancel, async {
@@ -490,7 +552,7 @@ impl EmbeddingProvider {
                     return Ok(());
                 }
                 self.tick.bump();
-                let outcome = install::install(&self.config, &self.hub, progress, cancel).await;
+                let outcome = install::install(config, &self.hub, progress, cancel).await;
                 self.tick.bump();
                 outcome
             })

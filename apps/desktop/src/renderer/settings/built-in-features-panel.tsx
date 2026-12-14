@@ -58,6 +58,7 @@ import {
 import { computerReadinessBlocking } from './computer-readiness';
 import { ComputerReadinessSection, useComputerReadiness } from './computer-readiness-section';
 import { isSshConnectionWindow } from '../desktop-connection';
+import { MemoryEmbeddingSetting } from './memory-embedding-setting';
 
 /** Browser Use and Computer Use drive this PC's browser and screen; a server
  *  window does not offer them. */
@@ -329,11 +330,15 @@ function FeatureDetailDialog({
   media,
   autoEffortBase,
   onAutoEffortBase,
+  memory,
+  providerSetup,
 }: {
   api: PanelContext['api'];
   media: MediaGenerationData;
   autoEffortBase: unknown;
   onAutoEffortBase(level: string): void;
+  memory: RecordValue;
+  providerSetup: unknown;
   state: FeatureState;
   computerReadiness: ReturnType<typeof useComputerReadiness>;
   gitStatus: DesktopGitCliStatus | null;
@@ -403,9 +408,10 @@ function FeatureDetailDialog({
         : null}
       {ready && feature.id === 'memory' && state.info.supported === false ? (
         <ExtensionNote>
-          {t('Semantic search is unavailable on Intel Macs. Memory uses keyword search only.')}
+          {t('The local embedding model is unavailable on Intel Macs.')}
         </ExtensionNote>
       ) : null}
+      {ready && feature.id === 'memory' && <MemoryEmbeddingSetting api={api} memory={memory} providerSetup={providerSetup} />}
       {feature.id === 'memory' && (
         <ExtensionNote>{t('Turning off pauses recall and summaries; saved memories are kept.')}</ExtensionNote>
       )}
@@ -909,6 +915,8 @@ export function BuiltInFeaturesPanel({
       media={media}
       autoEffortBase={toolModules.autoEffortBase}
       onAutoEffortBase={(level) => void run('setAutoEffortBase', [level])}
+      memory={record(toolModules.memory)}
+      providerSetup={data.providerSetup}
       onInstall={() => install(open.id)}
       onToggle={(next) => toggle(open.id, next)}
       onClose={onDetailClose ?? (() => setOpenId(null))}

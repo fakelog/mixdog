@@ -1688,7 +1688,7 @@ export type EffortJudgeInfo = { model: string, quantization: string, engine: str
 /**
  * The embedding model behind the memory module (`getEmbeddingInfo`).
  */
-export type EmbeddingInfo = { model: string, dtype: string | null, dimensions: number | null,
+export type EmbeddingInfo = { provider?: string, model: string, dtype: string | null, dimensions: number | null,
 /**
  * Empty until the model is loaded.
  */
@@ -4058,11 +4058,16 @@ export type MediaSetMediaPinParams = { opId: OpId, threadId?: ThreadId, input: J
 export type MediaStartMediaJobParams = { opId: OpId, threadId?: ThreadId, input: JsonValue, };
 
 /**
+ * The provider model selected in settings and applied at the next start.
+ */
+export type MemoryEmbeddingSelection = { provider: string, model: string, };
+
+/**
  * Params of `memory/memoryControl`.
  */
 export type MemoryMemoryControlParams = { opId: OpId, threadId?: ThreadId, args?: JsonValue, };
 
-export type MemoryModule = { enabled: boolean, installed: boolean, info: EmbeddingInfo, semanticSearchSupported: boolean, };
+export type MemoryModule = { enabled: boolean, installed: boolean, info: EmbeddingInfo, semanticSearchSupported: boolean, embeddingSelection?: MemoryEmbeddingSelection, };
 
 /**
  * Params of `memory/recall`.

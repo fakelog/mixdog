@@ -2814,6 +2814,32 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         workflow_host: config_hosts.clone(),
     };
 
+    // Pin the embedding backend until restart so every recall and index write uses one vector space.
+    let memory_embedding_setting = config.get(mixdog_services::memory::embed::remote::SETTING);
+    let memory_embeddings = memory_embedding_setting
+        .as_ref()
+        .and_then(mixdog_services::memory::embed::remote::Selection::parse)
+        .map(|selection| {
+            use mixdog_services::memory::embed::remote::{SETTING, Selection};
+            let configured = loaded_config.get().get("providers").and_then(|providers| providers.get(&selection.provider)).cloned().unwrap_or_default();
+            let loaded_config = loaded_config.clone();
+            let config = config.clone();
+            let env = b.env.clone();
+            let pinned = selection.clone();
+            let providers = Arc::new(move |id: &str| {
+                if model_proxy_client_mode
+                    || config.get(SETTING).as_ref().and_then(Selection::parse).as_ref() != Some(&pinned)
+                    || !mixdog_core_config::tool_modules::value::builtin_feature_active(&config.agent(), "memory", &*env, true)
+                {
+                    return None;
+                }
+                loaded_config.get().get("providers").and_then(|providers| providers.get(id)).cloned()
+            });
+            let remote = mixdog_services::memory::embed::remote::RemoteEmbedding::new(selection, &configured, providers, media_keys.clone(), http_send.clone());
+            Arc::new(mixdog_services::memory::embed::provider::EmbeddingProvider::remote(remote, b.models.tick.clone()))
+        })
+        .or_else(|| b.models.embeddings.clone());
+
     // ---- 6. the config-side domains -----------------------------------------------------------
     let domain_inputs = DomainInputs {
         secrets: secret_changes.clone(),
@@ -2834,7 +2860,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         ext_host: b.ext_host.clone(),
         processes: b.tidy_processes.clone(),
         catalog: b.catalog.clone(),
-        models: Models { tick: b.models.tick.clone(), embeddings: b.models.embeddings.clone(), effort_judge: b.models.effort_judge.clone() },
+        models: Models { tick: b.models.tick.clone(), embeddings: memory_embeddings.clone(), effort_judge: b.models.effort_judge.clone() },
         scopes: OpScopeSource::new(b.gates.clone(), b.thread_gates.clone()),
         limits: b.limits.clone(),
         cancel: b.cancel.clone(),
@@ -3645,14 +3671,16 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         .map_err(|_| ComposeError::AlreadyBound("hook transcripts"))?;
     let stored_sessions = Arc::new(mixdog_core_session::session::search_backfill::StoredSearchSessions::new(store_threads.clone(), session_lanes()));
     let late_cycle_llm = Arc::new(crate::late_session::LateCycleLlm::default()); // bound after `TurnPath::new` (the memory stack is an input of it)
-    if let Some(provider) = b.models.embeddings.clone() {
+    if let Some(provider) = memory_embeddings.clone() {
         start_notices.follow_embedding_install(provider, b.acquired.token());
     }
     let memory = mixdog_services::memory::boot::MemoryStack::start(mixdog_services::memory::boot::MemoryBoot {
         data_dir: b.data_dir.clone(),
         pg_runtime,
-        embedder: b.models.embeddings.clone(),
+        embedder: memory_embeddings,
         embedding_provider: config.full().get("embedding").and_then(|e| e.get("provider")).and_then(serde_json::Value::as_str).map(str::to_owned),
+        install_local_embeddings: memory_embedding_setting.as_ref().and_then(serde_json::Value::as_str)
+            == Some(mixdog_services::memory::embed::remote::LOCAL_MODEL),
         flags: mixdog_services::memory::runtime::RuntimeFlags::default(),
         progress: Some(start_notices.sink(MemoryStartNotices::EMBEDDING)),
         sensitive: sensitive.clone(),
