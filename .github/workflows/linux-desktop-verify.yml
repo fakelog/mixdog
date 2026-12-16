@@ -1,6 +1,6 @@
 name: linux-desktop-verify
 
-# Fast lane (default push): tests + tsc + i18n, AppImage/.deb build, basic
+# Fast lane (default push): tests + tsc + i18n, AppImage/.deb/Flatpak build, basic
 # headless smoke, glibc floor. Full lane (workflow_dispatch full=true, a
 # [linux-full] commit message, or the release workflow): also the N->N+1
 # update proof, the sandbox-enabled .deb smoke and the distro container
@@ -305,7 +305,7 @@ jobs:
       - name: System packages
         uses: ./.github/actions/apt-packages
         with:
-          packages: xvfb libgtk-3-0t64 libnss3 libasound2t64 libxss1 libxtst6 libgbm1 libsecret-1-dev libx11-dev libxi-dev libxtst-dev libxcb1-dev libxkbcommon-dev libdbus-1-dev pkg-config
+          packages: flatpak flatpak-builder xvfb libgtk-3-0t64 libnss3 libasound2t64 libxss1 libxtst6 libgbm1 libsecret-1-dev libx11-dev libxi-dev libxtst-dev libxcb1-dev libxkbcommon-dev libdbus-1-dev pkg-config
       - uses: actions/download-artifact@v5
         with:
           name: native-tools-glibc228-${{ matrix.arch }}
@@ -399,6 +399,8 @@ jobs:
           artifact-ids: ${{ matrix.arch == 'arm64' && inputs.package_arm64_id || inputs.package_x64_id }}
           digest-mismatch: error
           path: apps/desktop/dist
+      - name: Set up Flatpak packaging and installation
+        run: flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
       - name: Build Linux package
         if: ${{ !inputs.packages_prebuilt }}
         env:
@@ -410,9 +412,15 @@ jobs:
       - name: Verify staged Linux package and built paths
         if: ${{ !inputs.packages_prebuilt }}
         run: node apps/desktop/scripts/verify-staged-package.mjs --resources="apps/desktop/dist/$([ "${{ matrix.arch }}" = arm64 ] && echo linux-arm64-unpacked || echo linux-unpacked)/resources" --platform=linux --arch="${{ matrix.arch }}"
+      - name: Install Flatpak and verify sandboxed desktop and core startup
+        timeout-minutes: 10
+        run: |
+          flatpak install --user -y --bundle "apps/desktop/dist/mixdog-desktop-linux-$(uname -m).flatpak"
+          dbus-run-session -- xvfb-run -a --server-args="-screen 0 1440x900x24" \
+            node apps/desktop/scripts/linux-launch-smoke.mjs --flatpak smoke-flatpak
       - name: Package size
         run: |
-          ls -l apps/desktop/dist/*.AppImage apps/desktop/dist/*.deb
+          ls -l apps/desktop/dist/*.AppImage apps/desktop/dist/*.deb apps/desktop/dist/*.flatpak
           du -sh apps/desktop/dist/linux-*unpacked || true
       - name: glibc floor check self-test (must fail closed)
         run: bash apps/desktop/scripts/linux-glibc-floor-selftest.sh
@@ -516,7 +524,7 @@ jobs:
           SMOKE_SANDBOX=1 xvfb-run -a --server-args="-screen 0 1440x900x24" \
             node apps/desktop/scripts/linux-launch-smoke.mjs /opt/Mixdog/mixdog-desktop smoke-deb | tee smoke-deb/smoke.log
           grep -q 'sandbox: enabled' smoke-deb/smoke.log
-      - name: Upload AppImage, .deb and update feed
+      - name: Upload Linux packages and update feed
         if: ${{ always() && !inputs.packages_prebuilt }}
         uses: actions/upload-artifact@v5
         with:
@@ -524,6 +532,7 @@ jobs:
           path: |
             apps/desktop/dist/*.AppImage
             apps/desktop/dist/*.deb
+            apps/desktop/dist/*.flatpak
             apps/desktop/dist/latest-linux*.yml
           if-no-files-found: warn
       - name: Upload smoke screenshots and logs
@@ -534,6 +543,7 @@ jobs:
           path: |
             smoke/
             smoke-deb/
+            smoke-flatpak/
             package-verify.txt
             apparmor-profiles.txt
             sandbox-perms.txt
@@ -644,7 +654,7 @@ jobs:
           next=$(node -p "const [a,b,c]=require('./package.json').version.split('.');[a,b,Number(c)+1].join('.')")
           echo "N+1 version: $next"
           if [ "$PACKAGES_PREBUILT" != true ]; then npm run build; fi
-          npx --no-install electron-builder --linux --x64 --publish never "-c.extraMetadata.version=$next"
+          npx --no-install electron-builder --linux AppImage deb --x64 --publish never "-c.extraMetadata.version=$next"
           grep -q "^version: $next\$" dist/latest-linux.yml
           deb=$(ls dist/*.deb)
           dpkg-deb -f "$deb" Package Version | tee ../../next-deb-fields.txt

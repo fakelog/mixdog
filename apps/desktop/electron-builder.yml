@@ -162,6 +162,26 @@ linux:
   target:
     - target: AppImage
     - target: deb
+    - target: flatpak
+flatpak:
+  branch: stable
+  runtime: org.freedesktop.Platform
+  runtimeVersion: "25.08"
+  sdk: org.freedesktop.Sdk
+  base: org.electronjs.Electron2.BaseApp
+  baseVersion: "25.08"
+  useWaylandFlags: true
+  # Replace electron-builder's default home access. Keep ~/.mixdog private
+  # to the sandbox even when the user only grants individual project folders.
+  finishArgs:
+    - --persist=.mixdog
+    - --share=network
+    - --share=ipc
+    - --socket=wayland
+    - --socket=fallback-x11
+    - --device=dri
+    - --socket=pulseaudio
+    - --talk-name=org.freedesktop.Notifications
 deb:
   # AppArmor profile + alternatives (electron-builder defaults) plus Mixdog's
   # uinput udev/modprobe setup for Computer Use; see build/linux/*.tpl.

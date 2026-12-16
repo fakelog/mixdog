@@ -23,7 +23,7 @@ https://github.com/user-attachments/assets/af515dc9-b0fb-4b6a-aaa1-1d82db792ed0
   &nbsp;
   <a href="https://github.com/tribgames/mixdog/releases/latest/download/mixdog-desktop-linux-x86_64.AppImage"><img src="https://raw.githubusercontent.com/tribgames/mixdog/main/docs/assets/download-linux.svg" alt="Download for Linux" height="48"></a>
   <br>
-  <sub>macOS button is for Apple Silicon (M1 and later). Intel Mac? <a href="https://github.com/tribgames/mixdog/releases/latest/download/mixdog-desktop-mac-x64.dmg">Download for Intel Mac</a>. Linux button is the x64 AppImage; .deb and ARM64 builds are listed below.</sub>
+  <sub>macOS button is for Apple Silicon (M1 and later). Intel Mac? <a href="https://github.com/tribgames/mixdog/releases/latest/download/mixdog-desktop-mac-x64.dmg">Download for Intel Mac</a>. Linux button is the x64 AppImage; .deb, Flatpak and ARM64 builds are listed below.</sub>
 </p>
 
 <p align="center">
@@ -75,6 +75,8 @@ Download the desktop app:
 | Linux (x64, .deb)       | [`mixdog-desktop-linux-amd64.deb`](https://github.com/tribgames/mixdog/releases/latest/download/mixdog-desktop-linux-amd64.deb)             |
 | Linux (ARM64, AppImage) | [`mixdog-desktop-linux-arm64.AppImage`](https://github.com/tribgames/mixdog/releases/latest/download/mixdog-desktop-linux-arm64.AppImage)   |
 | Linux (ARM64, .deb)     | [`mixdog-desktop-linux-arm64.deb`](https://github.com/tribgames/mixdog/releases/latest/download/mixdog-desktop-linux-arm64.deb)             |
+| Linux (x64, Flatpak)    | `mixdog-desktop-linux-x86_64.flatpak` |
+| Linux (ARM64, Flatpak)  | `mixdog-desktop-linux-aarch64.flatpak` |
 
 Then sign in with a ChatGPT, Claude, Grok, or Muse Code account, or paste an API key. A
 five-step tutorial walks you through the rest.
@@ -82,6 +84,36 @@ five-step tutorial walks you through the rest.
 > [!NOTE]
 > The Windows installer and app are code-signed, and the Mac app is signed and
 > notarized. If SmartScreen still appears, choose **More info → Run anyway**.
+
+<details>
+<summary>Install or build the Linux Flatpak</summary>
+
+Download the bundle for your architecture from [GitHub Releases](https://github.com/tribgames/mixdog/releases).
+With Flatpak and the Flathub remote configured, run these commands from the download directory.
+
+```sh
+flatpak install --user ./mixdog-desktop-linux-$(uname -m).flatpak
+flatpak run io.mixdog.desktop
+```
+
+To upgrade, install the new bundle with `flatpak install --user --reinstall ./mixdog-desktop-linux-$(uname -m).flatpak`.
+The built-in desktop updater is disabled for Flatpak.
+
+Mixdog keeps its profile in the sandbox. To work on a project, grant access to its folder in Flatseal
+under **Filesystem → Other files** and restart Mixdog. Host commands and system-wide input integration
+are unavailable by default. Granting folder access does not make host CLI tools available.
+
+To build from a source checkout, install `flatpak` and `flatpak-builder` alongside the usual Linux build
+dependencies. Add Flathub for your user so electron-builder can fetch the runtime, SDK and Electron base.
+
+```sh
+flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+npm run build:linux --prefix apps/desktop
+```
+
+The Flatpak, AppImage and Debian package share the same desktop build in `apps/desktop/dist`.
+
+</details>
 
 <details>
 <summary>Supported providers</summary>

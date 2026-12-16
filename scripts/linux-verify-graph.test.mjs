@@ -530,6 +530,18 @@ test('Linux verification never destroys adopted bundles by calling the restaging
   assert.equal(download.if, '${{ inputs.packages_prebuilt }}');
   const prove = steps.findIndex((step) => step.run?.includes('linux-verify-package.sh apps/desktop/dist'));
   assert.ok(steps.indexOf(download) < prove, 'the adopted package must be in dist before the proof');
-  const upload = steps.find((step) => step.name === 'Upload AppImage, .deb and update feed');
+  const upload = steps.find((step) => step.name === 'Upload Linux packages and update feed');
   assert.equal(upload.if, '${{ always() && !inputs.packages_prebuilt }}');
+  assert.ok(upload.with.path.includes('apps/desktop/dist/*.flatpak'));
+});
+
+test('Flatpak keeps project access opt-in and stores the profile privately', () => {
+  const config = parse(readFileSync(new URL('../apps/desktop/electron-builder.yml', import.meta.url), 'utf8'));
+  assert.ok(config.linux.target.some(({ target }) => target === 'flatpak'));
+  const args = config.flatpak.finishArgs;
+  assert.ok(args.includes('--persist=.mixdog'));
+  assert.deepEqual(
+    args.filter((arg) => /^--(filesystem|socket=(system|session)-bus|talk-name|system-talk-name)/.test(arg)),
+    ['--talk-name=org.freedesktop.Notifications']
+  );
 });
