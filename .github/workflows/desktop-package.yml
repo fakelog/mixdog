@@ -690,6 +690,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "the packaged secure-desktop helper does not match its release signer pin (exit $LASTEXITCODE)"
           }
+      - name: Set up Flatpak packaging
+        if: inputs.platform == 'linux'
+        uses: ./.github/actions/apt-packages
+        with:
+          packages: flatpak flatpak-builder
+      - name: Configure Flathub for the Electron base and SDK
+        if: inputs.platform == 'linux'
+        run: flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
       - name: Build Unix desktop package
         id: unix-package
         if: inputs.platform != 'win32'
@@ -793,7 +801,7 @@ jobs:
         id: linux-subject
         if: inputs.platform == 'linux'
         shell: bash
-        run: node scripts/ci/release-assets.mjs record apps/desktop/dist/*.AppImage apps/desktop/dist/*.deb apps/desktop/dist/latest-linux*.yml
+        run: node scripts/ci/release-assets.mjs record apps/desktop/dist/*.AppImage apps/desktop/dist/*.deb apps/desktop/dist/*.flatpak apps/desktop/dist/latest-linux*.yml
       # github.event is the dispatch of the Deploy that called this: a release rehearsal's artifacts (unmerged code) live one day.
       - name: Upload the Linux packages for verification
         id: linux-package
@@ -804,8 +812,9 @@ jobs:
           path: |
             apps/desktop/dist/*.AppImage
             apps/desktop/dist/*.deb
+            apps/desktop/dist/*.flatpak
             apps/desktop/dist/latest-linux*.yml
-          # Already compressed (.AppImage, .deb).
+          # Already compressed (.AppImage, .deb, .flatpak).
           compression-level: 0
           if-no-files-found: error
           retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || '' }}
@@ -966,6 +975,8 @@ jobs:
           deb_arch=amd64
           [ "${{ inputs.arch }}" = arm64 ] && deb_arch=arm64
           deb="apps/desktop/dist/mixdog-desktop-linux-${deb_arch}.deb"
+          flatpak="apps/desktop/dist/mixdog-desktop-linux-$(uname -m).flatpak"
+          test -s "$flatpak"
           test -f "$asset"
           test -f "$deb"
           test -f "$feed"
@@ -981,4 +992,4 @@ jobs:
           # Windows and macOS feeds to the published assets: an updater refuses a download whose sha512 differs.
           RELEASE_VERSION="$(node -p "require('./apps/desktop/package.json').version")" \
             node scripts/post-release-check.mjs check-feed "$feed" "$asset" "$deb"
-          bash .github/scripts/upload-release-assets.sh "$asset" "$deb" "$feed"
+          bash .github/scripts/upload-release-assets.sh "$asset" "$deb" "$flatpak" "$feed"

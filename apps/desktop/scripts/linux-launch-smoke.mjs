@@ -1,5 +1,5 @@
-// Headless launch smoke for the packaged Linux AppImage. Run under xvfb-run:
-//   node scripts/linux-launch-smoke.mjs <AppImage|executable> <outDir>
+// Headless launch smoke for the packaged Linux desktop. Run under xvfb-run:
+//   node scripts/linux-launch-smoke.mjs <AppImage|executable|--flatpak> <outDir>
 import { spawn } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
@@ -8,21 +8,28 @@ import { join, resolve } from 'node:path';
 import WebSocket from 'ws';
 
 const [appImageArg, outDirArg] = process.argv.slice(2);
-if (!appImageArg || !outDirArg) throw new Error('usage: linux-launch-smoke.mjs <AppImage> <outDir>');
-const appImage = resolve(appImageArg);
+if (!appImageArg || !outDirArg) throw new Error('usage: linux-launch-smoke.mjs <AppImage|executable|--flatpak> <outDir>');
+const flatpak = appImageArg === '--flatpak';
+const appId = 'io.mixdog.desktop';
+const executable = flatpak ? 'flatpak' : resolve(appImageArg);
 const outDir = resolve(outDirArg);
 const port = 9333;
 // Extra launcher flags, e.g. SMOKE_LAUNCH_ARGS=--appimage-extract-and-run. Empty by default so an AppImage is mounted through its own (FUSE) runtime.
 const launchArgs = (process.env.SMOKE_LAUNCH_ARGS ?? '').split(' ').filter(Boolean);
 // SMOKE_SANDBOX=1 launches with the Chromium sandbox enabled (installed .deb); otherwise --no-sandbox is passed (AppImage on CI runners, root containers).
-const sandbox = process.env.SMOKE_SANDBOX === '1';
+const sandbox = flatpak || process.env.SMOKE_SANDBOX === '1';
 console.log(`sandbox: ${sandbox ? 'enabled' : 'disabled (--no-sandbox)'}`);
 const BOOT_TIMEOUT_MS = 180_000;
 // The diagnostics events of the app's boot: the core is up / the core could not be started.
 const READY_EVENT = 'daemon-service-ready';
 const FAILED_EVENT = 'daemon-service-start-failed';
 await mkdir(outDir, { recursive: true });
-const profile = await mkdtemp(join(tmpdir(), 'mixdog-smoke-'));
+// Keep the real HOME for Flatpak's user installation. Both the host test
+// and the sandbox can read this private directory without extra permissions.
+const profileRoot = flatpak ? join(process.env.HOME, '.var', 'app', appId, 'data') : tmpdir();
+if (flatpak) await mkdir(profileRoot, { recursive: true });
+const profile = await mkdtemp(join(profileRoot, 'mixdog-smoke-'));
+if (flatpak) launchArgs.unshift('run', '--user', appId + '//stable');
 const log = createWriteStream(join(outDir, 'app-stderr.log'));
 const diagnosticsFile = join(profile, 'user-data', 'logs', 'desktop-diagnostics.jsonl');
 const diagnosticEvents = async () => {
@@ -40,14 +47,13 @@ const diagnosticEvents = async () => {
 };
 
 const child = spawn(
-  appImage,
+  executable,
   [...launchArgs, ...(sandbox ? [] : ['--no-sandbox']), `--remote-debugging-port=${port}`],
   {
     env: {
       ...process.env,
       MIXDOG_DESKTOP_USER_DATA: join(profile, 'user-data'),
-      HOME: join(profile, 'home'),
-      XDG_CACHE_HOME: join(profile, 'home', '.cache'),
+      ...(flatpak ? {} : { HOME: join(profile, 'home'), XDG_CACHE_HOME: join(profile, 'home', '.cache') }),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: true,

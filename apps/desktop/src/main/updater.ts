@@ -76,8 +76,9 @@ export function startAutoUpdater(
   report?: UpdaterLog
 ): void {
   if (controller || checkInterval || startPromise) return;
-  if (!app.isPackaged || process.env.ELECTRON_RENDERER_URL) {
-    // Dev/unpackaged builds silently disable updates; the state is already
+  if (!app.isPackaged || process.env.ELECTRON_RENDERER_URL || process.env.FLATPAK_ID === 'io.mixdog.desktop') {
+    // Flatpak owns the read-only installation. Keep the updater disabled
+    // there and in development builds. The state is already
     // published to the Settings UI. A console.info here leaks into whatever
     // terminal launched the app and reads like an in-app message.
     publish({ status: 'disabled' });

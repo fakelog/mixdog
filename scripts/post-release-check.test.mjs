@@ -153,10 +153,12 @@ test('a Linux feed is held to the AppImage and .deb beside it before they are up
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-  // the published check reads both Linux feeds, each for its architecture's two files
+  // Flatpak bundles belong in the release but never in electron-updater feeds.
+  const bundles = ['mixdog-desktop-linux-aarch64.flatpak', 'mixdog-desktop-linux-x86_64.flatpak'];
+  assert.deepEqual(ASSET_CONTRACT.filter((name) => name.endsWith('.flatpak')).sort(), bundles);
   assert.deepEqual(
     Object.values(LINUX_FEEDS).flat().sort(),
-    ASSET_CONTRACT.filter((name) => /^mixdog-desktop-linux-/.test(name)).sort()
+    ASSET_CONTRACT.filter((name) => /^mixdog-desktop-linux-/.test(name) && !bundles.includes(name)).sort()
   );
 });
 

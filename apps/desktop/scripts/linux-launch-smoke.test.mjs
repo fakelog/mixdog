@@ -10,6 +10,8 @@ const main = read('../src/main/index.ts');
 const constant = (name) => new RegExp(`const ${name} = '([^']+)';`).exec(smoke)?.[1];
 
 test('the events the launch smoke waits for are written by the main process to the diagnostics log it reads', () => {
+  assert.match(main, /const writeBootDiagnostic = bootTimeline\.write/);
+  assert.match(main, /bootTimeline\.open\(log,/);
   for (const name of ['READY_EVENT', 'FAILED_EVENT']) {
     const event = constant(name);
     assert.ok(event, `${name} is not defined in the smoke`);
